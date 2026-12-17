@@ -1,0 +1,398 @@
+diff --git a/pcsx2-qt/MainWindow.cpp b/pcsx2-qt/MainWindow.cpp
+index 905291c..7ddde91 100644
+--- a/pcsx2-qt/MainWindow.cpp
++++ b/pcsx2-qt/MainWindow.cpp
+@@ -1334,6 +1334,14 @@ void MainWindow::updateWindowState(bool force_visible)
+ 	if (m_is_closing)
+ 		return;
+ 
++	// PS2TEST: in -nogui mode the window must never appear, not even for a moment when the game starts.
++	if (Host::InNoGUIMode())
++	{
++		if (isVisible())
++			setVisible(false);
++		return;
++	}
++
+ 	const bool hide_window = !isRenderingToMain() && shouldHideMainWindow();
+ 	const bool disable_resize = Host::GetBoolSettingValue("UI", "DisableWindowResize", false);
+ 	const bool has_window = s_vm_valid || m_display_surface;
+@@ -2952,13 +2960,17 @@ void MainWindow::createDisplayWidget(bool fullscreen, bool render_to_main)
+ 			m_display_surface->setGeometry(geometry());
+ 		else
+ 			restoreDisplayWindowGeometryFromConfig();
+-		m_display_surface->showNormal();
++		// PS2TEST: in -nogui mode the display window stays hidden; the TV gets the pictures.
++		if (!Host::InNoGUIMode())
++			m_display_surface->showNormal();
+ #else
+ 		if (m_is_temporarily_windowed && g_emu_thread->shouldRenderToMain())
+ 			m_display_container->setGeometry(geometry());
+ 		else
+ 			restoreDisplayWindowGeometryFromConfig();
+-		m_display_container->showNormal();
++		// PS2TEST: in -nogui mode the display window stays hidden; the TV gets the pictures.
++		if (!Host::InNoGUIMode())
++			m_display_container->showNormal();
+ #endif
+ 	}
+ 	else
+diff --git a/pcsx2/GS/GS.cpp b/pcsx2/GS/GS.cpp
+index 8291c3b..927d2ee 100644
+--- a/pcsx2/GS/GS.cpp
++++ b/pcsx2/GS/GS.cpp
+@@ -177,6 +177,9 @@ static void CloseGSDevice(bool clear_state)
+ 	if (!g_gs_device)
+ 		return;
+ 
++	// PS2TEST: give the TV picture textures back while the device is still here.
++	GSReleaseTVOutTextures();
++
+ 	ImGuiManager::Shutdown(clear_state);
+ 	g_gs_device->Destroy();
+ 	g_gs_device.reset();
+diff --git a/pcsx2/GS/Renderers/Common/GSRenderer.cpp b/pcsx2/GS/Renderers/Common/GSRenderer.cpp
+index 1d77040..52cf2c3 100644
+--- a/pcsx2/GS/Renderers/Common/GSRenderer.cpp
++++ b/pcsx2/GS/Renderers/Common/GSRenderer.cpp
+@@ -15,6 +15,11 @@
+ #include "pcsx2/Config.h"
+ #include "VMManager.h"
+ 
++#ifdef _WIN32
++#include "common/RedtapeWindows.h"
++#endif
++
++#include "common/Console.h"
+ #include "common/FileSystem.h"
+ #include "common/Image.h"
+ #include "common/Path.h"
+@@ -26,9 +31,15 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
++#include <cstdio>
++#include <cstdlib>
++#include <cmath>
++#include <cstring>
+ #include <deque>
+ #include <thread>
+ #include <mutex>
++#include <vector>
+ 
+ static void DumpGSPrivRegs(const GSPrivRegSet& r, const std::string& filename);
+ 
+@@ -53,6 +64,240 @@ static Common::Timer::Value s_last_gpu_reset_time;
+ // Screen alignment
+ static GSDisplayAlignment s_display_alignment = GSDisplayAlignment::Center;
+ 
++// PS2TEST: the picture the game's TV screen shows. Each frame the GS shows is drawn into a small
++// 512x288 picture and written as a file: 8 bytes (width, height, little-endian u32) and the rows.
++// The TV mod reads that file. It is the step before the picture goes over shared memory.
++static constexpr u32 TV_OUT_WIDTH = 2560;
++static constexpr u32 TV_OUT_HEIGHT = 1440;
++static constexpr float TV_OUT_CONTRAST = 0.35f; // deepen shadows and midtones, keep highlights clean
++static u8 s_tv_brightness_lut[256];
++static bool s_tv_brightness_lut_ready = false;
++static constexpr double TV_OUT_MIN_INTERVAL_MS = 33.0; // at most 30 pictures a second
++static GSTexture* s_tv_out_rt = nullptr;
++static std::unique_ptr<GSDownloadTexture> s_tv_out_dl;
++static GSDevice* s_tv_out_device = nullptr;
++static std::string s_tv_out_path;
++static bool s_tv_out_path_checked = false;
++static Common::Timer::Value s_tv_out_last = 0;
++static Common::Timer::Value s_tv_out_last_log = 0;
++static u32 s_tv_out_frames = 0;
++static std::vector<u8> s_tv_out_pixels;
++
++// PS2TEST: the picture also goes to shared memory, so the TV mod reads it with no file and no
++// delay. Header: 0 magic, 4 width, 8 height, 12 frame counter, 16 format (0 = RGBA), 64 pixels.
++static constexpr u32 TV_SHM_MAGIC = 0x54563250; // "P2VT"
++static constexpr u32 TV_SHM_HEADER = 64;
++#ifdef _WIN32
++static constexpr const wchar_t* TV_SHM_NAME = L"Local\\PS2VI-TV";
++static HANDLE s_tv_shm = nullptr;
++#endif
++static u8* s_tv_shm_ptr = nullptr;
++static u32 s_tv_shm_seq = 0;
++
++// Makes the block once and keeps it. Returns nullptr when it cannot be made.
++static u8* TVSharedEnsure()
++{
++#ifdef _WIN32
++	if (s_tv_shm_ptr)
++		return s_tv_shm_ptr;
++
++	const DWORD size = TV_SHM_HEADER + (TV_OUT_WIDTH * TV_OUT_HEIGHT * 4);
++	s_tv_shm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, TV_SHM_NAME);
++	if (!s_tv_shm)
++	{
++		Console.Error("PS2TEST: could not make the TV shared memory (error %u)", GetLastError());
++		return nullptr;
++	}
++
++	s_tv_shm_ptr = static_cast<u8*>(MapViewOfFile(s_tv_shm, FILE_MAP_ALL_ACCESS, 0, 0, size));
++	if (!s_tv_shm_ptr)
++	{
++		Console.Error("PS2TEST: could not map the TV shared memory (error %u)", GetLastError());
++		return nullptr;
++	}
++
++	Console.WriteLn("PS2TEST: the TV picture goes to shared memory Local\\PS2VI-TV (%ux%u)", TV_OUT_WIDTH, TV_OUT_HEIGHT);
++	return s_tv_shm_ptr;
++#else
++	return nullptr;
++#endif
++}
++
++#ifdef _WIN32
++static BOOL CALLBACK TVOutHideCallback(HWND window, LPARAM)
++{
++	DWORD pid = 0;
++	GetWindowThreadProcessId(window, &pid);
++	if (pid == GetCurrentProcessId() && IsWindowVisible(window))
++		ShowWindow(window, SW_HIDE);
++	return TRUE;
++}
++
++// PS2TEST: the picture goes to the TV page, so the emulator's own window is not needed. Hiding it
++// keeps the game drawing: the test showed 29.5 pictures a second with the window hidden.
++static void TVOutHideWindows()
++{
++	EnumWindows(&TVOutHideCallback, 0);
++	Console.WriteLn("PS2TEST: the emulator window is hidden");
++}
++#endif
++
++static void TVBrightnessLut()
++{
++	if (s_tv_brightness_lut_ready)
++		return;
++	for (int i = 0; i < 256; i++)
++	{
++		const float x = static_cast<float>(i) / 255.0f;
++		const float y = x - TV_OUT_CONTRAST * x * std::pow(1.0f - x, 3.0f);
++		s_tv_brightness_lut[i] = static_cast<u8>(std::min(255.0f, 255.0f * y));
++	}
++	s_tv_brightness_lut_ready = true;
++}
++
++// Copies one RGBA picture into the block. The counter goes up last, so a reader never takes half
++// a picture.
++static void TVSharedPublish(const u8* rgba)
++{
++	u8* const block = TVSharedEnsure();
++	if (!block)
++		return;
++
++	std::memcpy(block + TV_SHM_HEADER, rgba, static_cast<size_t>(TV_OUT_WIDTH) * TV_OUT_HEIGHT * 4);
++	*reinterpret_cast<u32*>(block + 4) = TV_OUT_WIDTH;
++	*reinterpret_cast<u32*>(block + 8) = TV_OUT_HEIGHT;
++	*reinterpret_cast<u32*>(block + 16) = 0;
++	*reinterpret_cast<u32*>(block + 0) = TV_SHM_MAGIC;
++	std::atomic_thread_fence(std::memory_order_release);
++	*reinterpret_cast<volatile u32*>(block + 12) = ++s_tv_shm_seq;
++}
++
++// PS2VI_TV_OFF=1 turns the picture off, so the emulator can run as it did before.
++static bool TVOutOff()
++{
++	static const bool off = []() {
++		const char* env = std::getenv("PS2VI_TV_OFF");
++		return env && *env && *env != '0';
++	}();
++	return off;
++}
++
++static const std::string& TVOutPath()
++{
++	if (!s_tv_out_path_checked)
++	{
++		s_tv_out_path_checked = true;
++		const char* env = std::getenv("PS2VI_TV_OUT");
++		s_tv_out_path = (env && *env) ? std::string(env) : Path::Combine(EmuFolders::AppRoot, "tv-live.rgba");
++		Console.WriteLn("PS2TEST: the TV picture is written to %s", s_tv_out_path.c_str());
++	}
++	return s_tv_out_path;
++}
++
++static void TVOutForget()
++{
++	s_tv_out_dl.reset();
++	if (s_tv_out_rt)
++	{
++		if (s_tv_out_device)
++			s_tv_out_device->Recycle(s_tv_out_rt);
++		s_tv_out_rt = nullptr;
++	}
++	s_tv_out_device = nullptr;
++}
++
++void GSReleaseTVOutTextures()
++{
++	TVOutForget();
++}
++
++// Called from the present path, right before the frame goes to the window.
++static void TVOutCapture(GSTexture* current, const GSVector4& src_uv, const GSVector4& dst_rect, float shader_time)
++{
++	if (!current || !g_gs_device || TVOutOff())
++		return;
++
++	const Common::Timer::Value now = Common::Timer::GetCurrentValue();
++	if (s_tv_out_last != 0 && Common::Timer::ConvertValueToMilliseconds(now - s_tv_out_last) < TV_OUT_MIN_INTERVAL_MS)
++		return;
++	s_tv_out_last = now;
++
++	if (s_tv_out_device != g_gs_device.get())
++		TVOutForget();
++
++	if (!s_tv_out_rt || !s_tv_out_dl)
++	{
++		s_tv_out_rt = g_gs_device->CreateRenderTarget(TV_OUT_WIDTH, TV_OUT_HEIGHT, GSTexture::Format::Color, true);
++		s_tv_out_dl = g_gs_device->CreateDownloadTexture(TV_OUT_WIDTH, TV_OUT_HEIGHT, GSTexture::Format::Color);
++		if (!s_tv_out_rt || !s_tv_out_dl)
++		{
++			TVOutForget();
++			return;
++		}
++		s_tv_out_device = g_gs_device.get();
++	}
++
++	const GSVector4i rc(0, 0, TV_OUT_WIDTH, TV_OUT_HEIGHT);
++	g_gs_device->ClearRenderTarget(s_tv_out_rt, 0);
++	g_gs_device->PresentRect(current, src_uv, s_tv_out_rt, dst_rect,
++		s_tv_shader_indices[GSConfig.TVShader], shader_time, BilnIf(GSConfig.LinearPresent != GSPostBilinearMode::Off));
++	s_tv_out_dl->CopyFromTexture(rc, s_tv_out_rt, rc, 0);
++	s_tv_out_dl->Flush();
++	if (!s_tv_out_dl->Map(rc))
++		return;
++
++	const u8* src = s_tv_out_dl->GetMapPointer();
++	const u32 src_pitch = s_tv_out_dl->GetMapPitch();
++	const u32 row_bytes = TV_OUT_WIDTH * sizeof(u32);
++	s_tv_out_pixels.resize(8 + static_cast<size_t>(row_bytes) * TV_OUT_HEIGHT);
++	const u32 header[2] = {TV_OUT_WIDTH, TV_OUT_HEIGHT};
++	std::memcpy(s_tv_out_pixels.data(), header, sizeof(header));
++	TVBrightnessLut();
++	for (u32 y = 0; y < TV_OUT_HEIGHT; y++)
++	{
++		const u8* const src_row = src + static_cast<size_t>(y) * src_pitch;
++		u8* const dst_row = s_tv_out_pixels.data() + 8 + static_cast<size_t>(y) * row_bytes;
++		for (u32 x = 0; x < row_bytes; x += 4)
++		{
++			dst_row[x + 0] = s_tv_brightness_lut[src_row[x + 0]];
++			dst_row[x + 1] = s_tv_brightness_lut[src_row[x + 1]];
++			dst_row[x + 2] = s_tv_brightness_lut[src_row[x + 2]];
++			dst_row[x + 3] = 255;
++		}
++	}
++	s_tv_out_dl->Unmap();
++
++	TVSharedPublish(s_tv_out_pixels.data() + 8);
++
++#ifdef _WIN32
++	// Hide once when the picture starts, and once more a second later in case the window came up late.
++	if (s_tv_shm_seq == 1 || s_tv_shm_seq == 30)
++		TVOutHideWindows();
++#endif
++
++	// The file stays as a second way in, and as the way to look at the picture by hand. Writing it
++	// eight times a second is enough for that.
++	if ((s_tv_shm_seq & 7) == 1)
++	{
++		const std::string& path = TVOutPath();
++		if (std::FILE* fp = FileSystem::OpenCFile(path.c_str(), "wb"))
++		{
++			std::fwrite(s_tv_out_pixels.data(), s_tv_out_pixels.size(), 1, fp);
++			std::fclose(fp);
++		}
++	}
++
++	// A line every ten seconds shows that the pictures still flow.
++	s_tv_out_frames++;
++	if (s_tv_out_last_log == 0 ||
++		Common::Timer::ConvertValueToMilliseconds(now - s_tv_out_last_log) >= 10000.0)
++	{
++		s_tv_out_last_log = now;
++		Console.WriteLn("PS2TEST: %u TV pictures written in the last 10 seconds (%ux%u)", s_tv_out_frames, TV_OUT_WIDTH, TV_OUT_HEIGHT);
++		s_tv_out_frames = 0;
++	}
++}
++
+ GSRenderer::GSRenderer()
+ 	: m_shader_time_start(Common::Timer::GetCurrentValue())
+ {
+@@ -73,6 +318,7 @@ void GSRenderer::Reset(bool hardware_reset)
+ void GSRenderer::Destroy()
+ {
+ 	GSCapture::EndCapture();
++	TVOutForget();
+ }
+ 
+ void GSRenderer::UpdateRenderFixes()
+@@ -687,6 +933,17 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
+ 			}
+ 		}
+ 
++		// PS2TEST: the picture for the game's TV screen. It must come before the present starts its
++		// render pass, because drawing into another target inside that pass breaks the GPU work.
++		if (current && !blank_frame)
++		{
++			const GSVector4 tv_draw_rect(CalculateDrawDstRect(TV_OUT_WIDTH, TV_OUT_HEIGHT, src_rect, current->GetSize(),
++				s_display_alignment, g_gs_device->UsesLowerLeftOrigin(), GetVideoMode() == GSVideoMode::SDTV_480P));
++			const u64 tv_time = Common::Timer::GetCurrentValue();
++			const float tv_shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(tv_time - m_shader_time_start));
++			TVOutCapture(current, src_uv, tv_draw_rect, tv_shader_time);
++		}
++
+ 		if (BeginPresentFrame(false))
+ 		{
+ 			if (current && !blank_frame)
+@@ -957,6 +1214,18 @@ void GSRenderer::StopGSDump()
+ 
+ void GSRenderer::PresentCurrentFrame()
+ {
++	// PS2TEST: the picture for the game's TV screen, before the present render pass starts.
++	if (GSTexture* tv_current = g_gs_device->GetCurrent())
++	{
++		const GSVector4i tv_src_rect(CalculateDrawSrcRect(tv_current, m_real_size));
++		const GSVector4 tv_src_uv(GSVector4(tv_src_rect) / GSVector4(tv_current->GetSize()).xyxy());
++		const GSVector4 tv_draw_rect(CalculateDrawDstRect(TV_OUT_WIDTH, TV_OUT_HEIGHT, tv_src_rect, tv_current->GetSize(),
++			s_display_alignment, g_gs_device->UsesLowerLeftOrigin(), GetVideoMode() == GSVideoMode::SDTV_480P));
++		const u64 tv_time = Common::Timer::GetCurrentValue();
++		const float tv_shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(tv_time - m_shader_time_start));
++		TVOutCapture(tv_current, tv_src_uv, tv_draw_rect, tv_shader_time);
++	}
++
+ 	if (BeginPresentFrame(false))
+ 	{
+ 		GSTexture* current = g_gs_device->GetCurrent();
+diff --git a/pcsx2/GS/Renderers/Common/GSRenderer.h b/pcsx2/GS/Renderers/Common/GSRenderer.h
+index 5f6f8d4..15dae07 100644
+--- a/pcsx2/GS/Renderers/Common/GSRenderer.h
++++ b/pcsx2/GS/Renderers/Common/GSRenderer.h
+@@ -7,6 +7,9 @@
+ #include <memory>
+ #include <string>
+ 
++// PS2TEST: gives the TV picture textures back to the GS device. Call before the device goes away.
++void GSReleaseTVOutTextures();
++
+ class GSRenderer : public GSState
+ {
+ private:
+diff --git a/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp b/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp
+index e3b8f7b..733da3b 100644
+--- a/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp
++++ b/pcsx2/GS/Renderers/OpenGL/GSDeviceOGL.cpp
+@@ -1903,6 +1903,8 @@ void GSDeviceOGL::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture
+ 
+ 	PSSetShaderResource(TEXTURE_TEXTURE, sTex);
+ 	PSSetSamplerState(filter == Biln ? m_convert.ln : m_convert.pt);
++	if (dTex)
++		OMSetRenderTargets(dTex, nullptr, nullptr);
+ 
+ 	// Flip y axis only when we render in the backbuffer
+ 	// By default everything is render in the wrong order (ie dx).

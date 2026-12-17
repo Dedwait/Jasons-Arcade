@@ -1,0 +1,371 @@
+diff --git a/hw/xbox/mcpx/apu/apu.c b/hw/xbox/mcpx/apu/apu.c
+index 1ee6dc4..f8fedac 100644
+--- a/hw/xbox/mcpx/apu/apu.c
++++ b/hw/xbox/mcpx/apu/apu.c
+@@ -314,6 +314,9 @@ static void mcpx_apu_wait_for_idle(MCPXAPUState *d)
+ static void mcpx_apu_resume(MCPXAPUState *d)
+ {
+     d->pause_requested = false;
++    /* Clear idle before waking the APU thread so a following wait_for_idle()
++     * cannot see a stale idle flag and snapshot a still-running DSP. */
++    d->is_idle = false;
+     qemu_cond_signal(&d->cond);
+ }
+ 
+@@ -377,9 +380,15 @@ static void mcpx_apu_vm_state_change(void *opaque, bool running, RunState state)
+ static int mcpx_apu_pre_load(void *opaque)
+ {
+     MCPXAPUState *d = opaque;
++    // Reset during snapshot load resumes the APU thread; stop it again so it
++    // cannot run with zeroed or partially loaded registers while VM state loads.
++    // Release the BQL while waiting, as the APU thread may need it for IRQs.
++    bql_unlock();
+     qemu_mutex_lock(&d->lock);
++    mcpx_apu_wait_for_idle(d);
+     mcpx_apu_reset_locked(d);
+     qemu_mutex_unlock(&d->lock);
++    bql_lock();
+     return 0;
+ }
+ 
+diff --git a/ui/xemu.c b/ui/xemu.c
+index ade808e..5c90a83 100644
+--- a/ui/xemu.c
++++ b/ui/xemu.c
+@@ -511,6 +511,8 @@ static void handle_mousewheel(SDL_Event *ev)
+     qemu_input_event_sync();
+ }
+ 
++static void xemu_tv_save_snapshot(void);
++
+ static void handle_windowevent(SDL_Event *ev)
+ {
+     struct xemu_console *scon = get_scon_from_window(ev->window.windowID);
+@@ -583,6 +585,7 @@ static void handle_windowevent(SDL_Event *ev)
+             }
+             if (allow_close) {
+                 shutdown_action = SHUTDOWN_ACTION_POWEROFF;
++                xemu_tv_save_snapshot();
+                 qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+             }
+         } else {
+@@ -818,6 +821,208 @@ static void report_stats(void)
+  * Renders the main interface. Usually called from the main thread,
+  * but may sometimes be called from another thread.
+  */
++// PS2VI direct TV output: read the finished frame from the OpenGL back buffer and copy it
++// straight to the TV mod through shared memory, with no window capture. Header: 0 magic,
++// 4 width, 8 height, 12 frame counter, 16 format (0 = RGBA), 64 pixels. The finished frame is
++// given the shadow-only contrast curve used by the other TV builds.
++#define TV_OUT_WIDTH 2560
++#define TV_OUT_HEIGHT 1440
++#define TV_OUT_CONTRAST 0.35f
++#define TV_SHM_MAGIC 0x54563250u
++#define TV_SHM_HEADER 64
++#define TV_OUT_MIN_INTERVAL_MS 33
++
++static int s_tv_cfg = -1;
++static const char *s_tv_file_path;
++static HANDLE s_tv_shm;
++static unsigned char *s_tv_shm_ptr;
++static int s_tv_shm_failed;
++static uint32_t s_tv_shm_seq;
++static unsigned char *s_tv_src;
++static size_t s_tv_src_cap;
++static Uint64 s_tv_last_ms;
++static int s_tv_map_ww;
++static int s_tv_x0[TV_OUT_WIDTH];
++static int s_tv_x1[TV_OUT_WIDTH];
++static unsigned int s_tv_wx[TV_OUT_WIDTH];
++static unsigned char s_tv_lut[256];
++static bool s_tv_lut_ready;
++
++static int xemu_tv_enabled(void)
++{
++    if (s_tv_cfg < 0) {
++        const char *off = getenv("PS2VI_TV_OFF");
++        const char *path = getenv("PS2VI_TV_OUT");
++        if ((off && *off && *off != '0') || !path || !*path) {
++            s_tv_cfg = 0;
++        } else {
++            s_tv_cfg = 1;
++            s_tv_file_path = path;
++            fprintf(stderr, "PS2VI: the TV picture goes to shared memory Local\\\\PS2VI-TV (2560x1440)\n");
++        }
++    }
++    return s_tv_cfg;
++}
++
++static unsigned char *xemu_tv_shared(void)
++{
++    if (s_tv_shm_ptr) {
++        return s_tv_shm_ptr;
++    }
++    if (s_tv_shm_failed) {
++        return NULL;
++    }
++    const DWORD size = TV_SHM_HEADER + (TV_OUT_WIDTH * TV_OUT_HEIGHT * 4);
++    s_tv_shm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, size,
++                                  L"Local\\PS2VI-TV");
++    if (!s_tv_shm) {
++        s_tv_shm_failed = 1;
++        fprintf(stderr, "PS2VI: could not make the TV shared memory (error %lu)\n",
++                (unsigned long)GetLastError());
++        return NULL;
++    }
++    s_tv_shm_ptr = (unsigned char *)MapViewOfFile(s_tv_shm, FILE_MAP_ALL_ACCESS, 0, 0, size);
++    if (!s_tv_shm_ptr) {
++        s_tv_shm_failed = 1;
++        fprintf(stderr, "PS2VI: could not map the TV shared memory (error %lu)\n",
++                (unsigned long)GetLastError());
++        return NULL;
++    }
++    return s_tv_shm_ptr;
++}
++
++static void xemu_tv_capture(SDL_Window *window)
++{
++    if (!xemu_tv_enabled() || !window) {
++        return;
++    }
++    const Uint64 now = SDL_GetTicks();
++    if (s_tv_last_ms && now - s_tv_last_ms < TV_OUT_MIN_INTERVAL_MS) {
++        return;
++    }
++    int ww = 0, wh = 0;
++    if (!SDL_GetWindowSizeInPixels(window, &ww, &wh) || ww <= 0 || wh <= 0 ||
++        ww > 8192 || wh > 8192) {
++        return;
++    }
++    s_tv_last_ms = now;
++
++    const size_t need = (size_t)ww * (size_t)wh * 4;
++    if (s_tv_src_cap < need) {
++        unsigned char *nb = realloc(s_tv_src, need);
++        if (!nb) {
++            return;
++        }
++        s_tv_src = nb;
++        s_tv_src_cap = need;
++    }
++
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    glReadBuffer(GL_BACK);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
++    glReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, s_tv_src);
++
++    unsigned char *const block = xemu_tv_shared();
++    if (!block) {
++        return;
++    }
++    unsigned char *const out = block + TV_SHM_HEADER;
++
++    if (s_tv_map_ww != ww) {
++        for (int x = 0; x < TV_OUT_WIDTH; x++) {
++            const int64_t fx = ((int64_t)(2 * x + 1) * ww * 32768) / TV_OUT_WIDTH - 32768;
++            if (fx <= 0) {
++                s_tv_x0[x] = s_tv_x1[x] = 0;
++                s_tv_wx[x] = 0;
++            } else {
++                const int ix = (int)(fx >> 16);
++                if (ix >= ww - 1) {
++                    s_tv_x0[x] = s_tv_x1[x] = ww - 1;
++                    s_tv_wx[x] = 0;
++                } else {
++                    s_tv_x0[x] = ix;
++                    s_tv_x1[x] = ix + 1;
++                    s_tv_wx[x] = (unsigned int)(fx & 0xffff);
++                }
++            }
++        }
++        s_tv_map_ww = ww;
++    }
++
++    if (!s_tv_lut_ready) {
++        for (int i = 0; i < 256; i++) {
++            const float x = (float)i / 255.0f;
++            const float y = x - TV_OUT_CONTRAST * x * powf(1.0f - x, 3.0f);
++            s_tv_lut[i] = (unsigned char)(y > 1.0f ? 255.0f : 255.0f * y);
++        }
++        s_tv_lut_ready = true;
++    }
++
++    const size_t src_row_bytes = (size_t)ww * 4;
++    for (int y = 0; y < TV_OUT_HEIGHT; y++) {
++        const int64_t fy = ((int64_t)(2 * y + 1) * wh * 32768) / TV_OUT_HEIGHT - 32768;
++        int y0, y1;
++        unsigned int wy;
++        if (fy <= 0) {
++            y0 = y1 = 0;
++            wy = 0;
++        } else {
++            const int iy = (int)(fy >> 16);
++            if (iy >= wh - 1) {
++                y0 = y1 = wh - 1;
++                wy = 0;
++            } else {
++                y0 = iy;
++                y1 = iy + 1;
++                wy = (unsigned int)(fy & 0xffff);
++            }
++        }
++        const unsigned int wy0 = 65536 - wy;
++        const unsigned char *const r0 = s_tv_src + (size_t)(wh - 1 - y0) * src_row_bytes;
++        const unsigned char *const r1 = s_tv_src + (size_t)(wh - 1 - y1) * src_row_bytes;
++        unsigned char *const drow = out + (size_t)y * TV_OUT_WIDTH * 4;
++        for (int x = 0; x < TV_OUT_WIDTH; x++) {
++            const int ax0 = s_tv_x0[x], ax1 = s_tv_x1[x];
++            const unsigned int wx = s_tv_wx[x], wx0 = 65536 - wx;
++            const unsigned char *const p00 = r0 + ax0 * 4;
++            const unsigned char *const p10 = r0 + ax1 * 4;
++            const unsigned char *const p01 = r1 + ax0 * 4;
++            const unsigned char *const p11 = r1 + ax1 * 4;
++            unsigned char *const d = drow + x * 4;
++            for (int c = 0; c < 3; c++) {
++                const uint64_t a = (uint64_t)p00[c] * wx0 + (uint64_t)p10[c] * wx;
++                const uint64_t b = (uint64_t)p01[c] * wx0 + (uint64_t)p11[c] * wx;
++                const unsigned int v = (unsigned int)((a * wy0 + b * wy) >> 32);
++                d[c] = s_tv_lut[v > 255 ? 255 : v];
++            }
++            d[3] = 255;
++        }
++    }
++
++    const uint32_t width = TV_OUT_WIDTH;
++    const uint32_t height = TV_OUT_HEIGHT;
++    const uint32_t format = 0;
++    const uint32_t magic = TV_SHM_MAGIC;
++    memcpy(block + 4, &width, 4);
++    memcpy(block + 8, &height, 4);
++    memcpy(block + 16, &format, 4);
++    memcpy(block + 0, &magic, 4);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++    const uint32_t seq = ++s_tv_shm_seq;
++    __atomic_store_n((volatile uint32_t *)(block + 12), seq, __ATOMIC_RELEASE);
++
++    if ((seq % 16) == 1) {
++        FILE *fp = fopen(s_tv_file_path, "wb");
++        if (fp) {
++            const uint32_t hdr[2] = {TV_OUT_WIDTH, TV_OUT_HEIGHT};
++            fwrite(hdr, sizeof(hdr), 1, fp);
++            fwrite(out, (size_t)TV_OUT_WIDTH * TV_OUT_HEIGHT * 4, 1, fp);
++            fclose(fp);
++        }
++    }
++}
++
+ static void gl_render_frame(struct xemu_console *scon)
+ {
+     static bool rendering;
+@@ -877,6 +1082,7 @@ static void gl_render_frame(struct xemu_console *scon)
+ 
+     xemu_hud_render();
+     glFinish();
++    xemu_tv_capture(scon->real_window);
+ 
+     if (release_surface_texture) {
+         glDeleteTextures(1, &tex);
+@@ -935,6 +1141,63 @@ static bool event_watch_callback(void *userdata, SDL_Event *event)
+     return true; // Ignored
+ }
+ 
++static void xemu_tv_snapshot_status(const char *text)
++{
++    const char *path = getenv("PS2VI_TV_SNAPSHOT_STATUS");
++    if (!path || !*path) return;
++    FILE *fp = fopen(path, "w");
++    if (fp) { fputs(text, fp); fclose(fp); }
++}
++
++static void xemu_tv_save_snapshot(void)
++{
++    static bool done = false;
++    const char *name = getenv("PS2VI_TV_SNAPSHOT_SAVE");
++    if (done || !name || !*name) return;
++    done = true;
++    Error *err = NULL;
++    /* The TV window is hidden and its last surface texture may already be
++     * deleted, so skip the optional snapshot thumbnail on close. */
++    xemu_snapshots_set_framebuffer_texture(0, false);
++    xemu_snapshots_save(name, &err);
++    if (err) {
++        fprintf(stderr, "PS2VI: snapshot save failed: %s\n", error_get_pretty(err));
++        error_free(err);
++        xemu_tv_snapshot_status("error\n");
++    } else {
++        fprintf(stderr, "PS2VI: snapshot saved: %s\n", name);
++        const char *old = getenv("PS2VI_TV_SNAPSHOT_DELETE");
++        if (old && *old && strcmp(old, name) != 0) {
++            Error *derr = NULL;
++            xemu_snapshots_delete(old, &derr);
++            if (derr) {
++                fprintf(stderr, "PS2VI: snapshot delete failed: %s\n", error_get_pretty(derr));
++                error_free(derr);
++            } else {
++                fprintf(stderr, "PS2VI: snapshot deleted: %s\n", old);
++            }
++        }
++        xemu_tv_snapshot_status("saved\n");
++    }
++}
++
++static void xemu_tv_load_snapshot(void)
++{
++    static int state = 0;
++    const char *name = getenv("PS2VI_TV_SNAPSHOT_LOAD");
++    if (!name || !*name) { if (!state) state = 2; return; }
++    if (state || s_tv_shm_seq < 30 || !runstate_is_running()) return;
++    state = 1;
++    Error *err = NULL;
++    xemu_snapshots_load(name, &err);
++    if (err) {
++        fprintf(stderr, "PS2VI: snapshot load failed: %s\n", error_get_pretty(err));
++        error_free(err);
++    } else {
++        fprintf(stderr, "PS2VI: snapshot loaded: %s\n", name);
++    }
++}
++
+ static void poll_events(struct xemu_console *scon)
+ {
+     SDL_Event ev1, *ev = &ev1;
+@@ -966,6 +1229,7 @@ static void poll_events(struct xemu_console *scon)
+             }
+             if (allow_close) {
+                 shutdown_action = SHUTDOWN_ACTION_POWEROFF;
++                xemu_tv_save_snapshot();
+                 qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_UI);
+             }
+             break;
+@@ -993,6 +1257,7 @@ static void poll_events(struct xemu_console *scon)
+     }
+ 
+     xemu_main_loop_lock();
++    xemu_tv_load_snapshot();
+     xemu_input_update_controllers();
+     xemu_main_loop_unlock();
+ }
+@@ -1075,6 +1340,10 @@ static void display_very_early_init(DisplayOptions *o)
+     }
+ 
+     SDL_WindowFlags window_flags = (SDL_WindowFlags)(SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
++    if (xemu_tv_enabled()) {
++        // Direct TV output needs no window on screen.
++        window_flags = (SDL_WindowFlags)(window_flags | SDL_WINDOW_HIDDEN);
++    }
+ 
+     // Create main window
+     m_window = SDL_CreateWindow(
+@@ -1147,7 +1416,10 @@ static void display_early_init(DisplayOptions *o)
+     SDL_GL_MakeCurrent(m_window, m_context);
+     SDL_GL_SetSwapInterval(g_config.display.window.vsync ? 1 : 0);
+ #ifdef _WIN32
+-    win32_dxgi_present_init(m_window);
++    // Direct TV output reads the normal OpenGL back buffer, so keep the DXGI path off.
++    if (!xemu_tv_enabled()) {
++        win32_dxgi_present_init(m_window);
++    }
+ #endif
+     xemu_hud_init(m_window, m_context);
+ }

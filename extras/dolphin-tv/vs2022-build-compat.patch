@@ -1,0 +1,14 @@
+diff --git a/Source/PCH/pch.h b/Source/PCH/pch.h
+index 7a0d5ee..648ad07 100644
+--- a/Source/PCH/pch.h
++++ b/Source/PCH/pch.h
+@@ -6,7 +6,8 @@
+ #define STRINGIFY_HELPER(x) #x
+ #define STRINGIFY(x) STRINGIFY_HELPER(x)
+ 
+-#if defined _MSC_FULL_VER && _MSC_FULL_VER < 195136252
++// PS2VI: VS 2022 (14.44) also builds this source; see extras/dolphin-tv in Jasons-Arcade.
++#if 0
+ #pragma message("Current _MSC_FULL_VER: " STRINGIFY(_MSC_FULL_VER))
+ #error Please update your build environment to the latest Visual Studio 2026!
+ #endif

@@ -1,0 +1,469 @@
+diff --git a/projects/msvc/GLideN64.vcxproj b/projects/msvc/GLideN64.vcxproj
+index 4a8898a..affbaff 100644
+--- a/projects/msvc/GLideN64.vcxproj
++++ b/projects/msvc/GLideN64.vcxproj
+@@ -318,6 +318,9 @@ copy /Y "$(OutDir)$(TargetName).*" "$(Mupen64PluginsDir_x64)")</Command>
+     <ClCompile Include="..\..\src\Graphics\OpenGLContext\windows\WindowsWGL.cpp">
+       <ExcludedFromBuild Condition="'$(Configuration)'=='Debug_mupenplus' Or '$(Configuration)'=='Release_mupenplus'">true</ExcludedFromBuild>
+     </ClCompile>
++    <ClCompile Include="..\..\src\Graphics\OpenGLContext\windows\TVOutput.cpp">
++      <ExcludedFromBuild Condition="'$(Configuration)'=='Debug_mupenplus' Or '$(Configuration)'=='Release_mupenplus'">true</ExcludedFromBuild>
++    </ClCompile>
+     <ClCompile Include="..\..\src\gSP.cpp" />
+     <ClCompile Include="..\..\src\iob.cpp">
+       <ExcludedFromBuild Condition="'$(Platform)'=='Win32'">true</ExcludedFromBuild>
+diff --git a/src/Graphics/OpenGLContext/windows/TVOutput.cpp b/src/Graphics/OpenGLContext/windows/TVOutput.cpp
+new file mode 100644
+index 0000000..aae8168
+--- /dev/null
++++ b/src/Graphics/OpenGLContext/windows/TVOutput.cpp
+@@ -0,0 +1,386 @@
++#include "TVOutput.h"
++
++#include <windows.h>
++#include <GL/gl.h>
++#include <math.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "Graphics/OpenGLContext/GLFunctions.h"
++
++// PS2VI direct TV output: finished OpenGL frames go to Local\PS2VI-TV shared
++// memory (with a tv-live.rgba fallback) instead of a captured window.
++// Header: 0 magic, 4 width, 8 height, 12 frame counter, 16 format (0 = RGBA),
++// 64 pixels. The finished frame gets the shadow-only contrast curve used by the other TV builds.
++#define TV_OUT_WIDTH 2560
++#define TV_OUT_HEIGHT 1440
++#define TV_OUT_CONTRAST 0.35f
++#define TV_SHM_MAGIC 0x54563250u
++#define TV_SHM_HEADER 64
++#define TV_OUT_MIN_INTERVAL_MS 30
++#define TV_SLOTS 2
++
++struct TvSlot {
++	unsigned char *buf;
++	size_t cap;
++	int ww;
++	int wh;
++	bool busy;
++};
++
++static unsigned char s_tv_lut[256];
++static bool s_tv_lut_ready = false;
++static void tv_build_lut(void)
++{
++	if (s_tv_lut_ready)
++		return;
++	for (int i = 0; i < 256; i++) {
++		const float x = (float)i / 255.0f;
++		const float y = x - TV_OUT_CONTRAST * x * powf(1.0f - x, 3.0f);
++		s_tv_lut[i] = (unsigned char)(y > 1.0f ? 255.0f : 255.0f * y);
++	}
++	s_tv_lut_ready = true;
++}
++
++static int s_tv_cfg = -1;
++static const char *s_tv_file_path = NULL;
++static HANDLE s_tv_shm = NULL;
++static unsigned char *s_tv_shm_ptr = NULL;
++static int s_tv_shm_failed = 0;
++static uint32_t s_tv_shm_seq = 0;
++static ULONGLONG s_tv_last_ms = 0;
++static int s_tv_map_ww = 0;
++static int s_tv_map_wh = 0;
++static unsigned char s_tv_tmp[4096 * 4];
++static uint32_t s_tv_xoff0[TV_OUT_WIDTH];
++static uint32_t s_tv_xoff1[TV_OUT_WIDTH];
++static unsigned short s_tv_xw[TV_OUT_WIDTH];
++static uint32_t s_tv_yoff0[TV_OUT_HEIGHT];
++static uint32_t s_tv_yoff1[TV_OUT_HEIGHT];
++static unsigned short s_tv_yw[TV_OUT_HEIGHT];
++
++static CRITICAL_SECTION s_tv_lock;
++static bool s_tv_lock_init = false;
++static HANDLE s_tv_event = NULL;
++static HANDLE s_tv_thread = NULL;
++static int s_tv_pending = -1;
++static int s_tv_next_slot = 0;
++static bool s_tv_quit = false;
++static TvSlot s_tv_slots[TV_SLOTS];
++
++bool tv_output_enabled(void)
++{
++	if (s_tv_cfg < 0) {
++		const char *off = getenv("PS2VI_TV_OFF");
++		const char *path = getenv("PS2VI_TV_OUT");
++		if ((off && *off && *off != '0') || !path || !*path) {
++			s_tv_cfg = 0;
++		} else {
++			s_tv_cfg = 1;
++			s_tv_file_path = path;
++		}
++	}
++	return s_tv_cfg != 0;
++}
++
++static unsigned char *tv_shared(void)
++{
++	if (s_tv_shm_ptr)
++		return s_tv_shm_ptr;
++	if (s_tv_shm_failed)
++		return NULL;
++	const DWORD size = TV_SHM_HEADER + (TV_OUT_WIDTH * TV_OUT_HEIGHT * 4);
++	s_tv_shm = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, size, L"Local\\PS2VI-TV");
++	if (!s_tv_shm) {
++		s_tv_shm_failed = 1;
++		return NULL;
++	}
++	s_tv_shm_ptr = (unsigned char *)MapViewOfFile(s_tv_shm, FILE_MAP_ALL_ACCESS, 0, 0, size);
++	if (!s_tv_shm_ptr) {
++		s_tv_shm_failed = 1;
++		return NULL;
++	}
++	return s_tv_shm_ptr;
++}
++
++static void tv_build_maps(int ww, int wh)
++{
++	for (int x = 0; x < TV_OUT_WIDTH; x++) {
++		const int64_t fx = ((int64_t)(2 * x + 1) * ww * 128) / TV_OUT_WIDTH - 128;
++		int ix = 0;
++		unsigned int w = 0;
++		if (fx > 0) {
++			ix = (int)(fx >> 8);
++			if (ix >= ww - 1) {
++				ix = ww - 1;
++			} else {
++				w = (unsigned int)(fx & 255);
++			}
++		}
++		s_tv_xoff0[x] = (uint32_t)ix * 4;
++		s_tv_xoff1[x] = (uint32_t)(w ? ix + 1 : ix) * 4;
++		s_tv_xw[x] = (unsigned short)w;
++	}
++	const uint32_t stride = (uint32_t)ww * 4;
++	for (int y = 0; y < TV_OUT_HEIGHT; y++) {
++		const int64_t fy = ((int64_t)(2 * y + 1) * wh * 128) / TV_OUT_HEIGHT - 128;
++		int iy = 0;
++		unsigned int w = 0;
++		if (fy > 0) {
++			iy = (int)(fy >> 8);
++			if (iy >= wh - 1) {
++				iy = wh - 1;
++			} else {
++				w = (unsigned int)(fy & 255);
++			}
++		}
++		s_tv_yoff0[y] = (uint32_t)(wh - 1 - iy) * stride;
++		s_tv_yoff1[y] = (uint32_t)(wh - 1 - (w ? iy + 1 : iy)) * stride;
++		s_tv_yw[y] = (unsigned short)w;
++	}
++	s_tv_map_ww = ww;
++	s_tv_map_wh = wh;
++}
++
++static void tv_publish(int ww, int wh, const unsigned char *src)
++{
++	unsigned char *const block = tv_shared();
++	if (!block)
++		return;
++	if (s_tv_map_ww != ww || s_tv_map_wh != wh)
++		tv_build_maps(ww, wh);
++	tv_build_lut();
++	unsigned char *const out = block + TV_SHM_HEADER;
++
++	for (int y = 0; y < TV_OUT_HEIGHT; y++) {
++		const unsigned char *r0 = src + s_tv_yoff0[y];
++		const unsigned char *row = r0;
++		const unsigned int wy = s_tv_yw[y];
++		if (wy != 0) {
++			const unsigned char *r1 = src + s_tv_yoff1[y];
++			const unsigned int wy0 = 256 - wy;
++			const unsigned char *a = r0;
++			const unsigned char *b = r1;
++			unsigned char *t = s_tv_tmp;
++			const unsigned char *const tend = t + ww * 4;
++			while (t < tend) {
++				*t++ = (unsigned char)((a[0] * wy0 + b[0] * wy) >> 8);
++				++a;
++				++b;
++			}
++			row = s_tv_tmp;
++		}
++		unsigned char *d = out + (size_t)y * TV_OUT_WIDTH * 4;
++		for (int x = 0; x < TV_OUT_WIDTH; x++) {
++			const unsigned char *p0 = row + s_tv_xoff0[x];
++			const unsigned char *p1 = row + s_tv_xoff1[x];
++			const unsigned int wx = s_tv_xw[x];
++			const unsigned int wx0 = 256 - wx;
++			const unsigned int v0 = (p0[0] * wx0 + p1[0] * wx) >> 8;
++			const unsigned int v1 = (p0[1] * wx0 + p1[1] * wx) >> 8;
++			const unsigned int v2 = (p0[2] * wx0 + p1[2] * wx) >> 8;
++			d[0] = s_tv_lut[v0 > 255 ? 255 : v0];
++			d[1] = s_tv_lut[v1 > 255 ? 255 : v1];
++			d[2] = s_tv_lut[v2 > 255 ? 255 : v2];
++			d[3] = 255;
++			d += 4;
++		}
++	}
++
++	const uint32_t width = TV_OUT_WIDTH;
++	const uint32_t height = TV_OUT_HEIGHT;
++	const uint32_t format = 0;
++	const uint32_t magic = TV_SHM_MAGIC;
++	memcpy(block + 4, &width, 4);
++	memcpy(block + 8, &height, 4);
++	memcpy(block + 16, &format, 4);
++	memcpy(block + 0, &magic, 4);
++	MemoryBarrier();
++	const uint32_t seq = ++s_tv_shm_seq;
++	*(volatile uint32_t *)(block + 12) = seq;
++	MemoryBarrier();
++
++	if ((seq % 16) == 1) {
++		FILE *fp = fopen(s_tv_file_path, "wb");
++		if (fp) {
++			const uint32_t hdr[2] = {TV_OUT_WIDTH, TV_OUT_HEIGHT};
++			fwrite(hdr, sizeof(hdr), 1, fp);
++			fwrite(out, (size_t)TV_OUT_WIDTH * TV_OUT_HEIGHT * 4, 1, fp);
++			fclose(fp);
++		}
++	}
++}
++
++static DWORD WINAPI tv_worker(LPVOID)
++{
++	for (;;) {
++		WaitForSingleObject(s_tv_event, INFINITE);
++		EnterCriticalSection(&s_tv_lock);
++		const bool quit = s_tv_quit;
++		LeaveCriticalSection(&s_tv_lock);
++		if (quit)
++			break;
++		for (;;) {
++			int slot = -1;
++			EnterCriticalSection(&s_tv_lock);
++			if (s_tv_pending >= 0) {
++				slot = s_tv_pending;
++				s_tv_pending = -1;
++			}
++			LeaveCriticalSection(&s_tv_lock);
++			if (slot < 0)
++				break;
++			TvSlot &job = s_tv_slots[slot];
++			tv_publish(job.ww, job.wh, job.buf);
++			EnterCriticalSection(&s_tv_lock);
++			job.busy = false;
++			LeaveCriticalSection(&s_tv_lock);
++		}
++	}
++	return 0;
++}
++
++static bool tv_worker_start(void)
++{
++	if (!s_tv_lock_init) {
++		InitializeCriticalSection(&s_tv_lock);
++		s_tv_lock_init = true;
++	}
++	if (s_tv_thread)
++		return true;
++	s_tv_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++	if (!s_tv_event)
++		return false;
++	EnterCriticalSection(&s_tv_lock);
++	s_tv_quit = false;
++	s_tv_pending = -1;
++	LeaveCriticalSection(&s_tv_lock);
++	s_tv_thread = CreateThread(NULL, 0, tv_worker, NULL, 0, NULL);
++	if (!s_tv_thread) {
++		CloseHandle(s_tv_event);
++		s_tv_event = NULL;
++		return false;
++	}
++	return true;
++}
++
++void tv_output_stop(void)
++{
++	if (!s_tv_lock_init)
++		return;
++	if (s_tv_thread) {
++		EnterCriticalSection(&s_tv_lock);
++		s_tv_quit = true;
++		LeaveCriticalSection(&s_tv_lock);
++		if (s_tv_event)
++			SetEvent(s_tv_event);
++		WaitForSingleObject(s_tv_thread, 1000);
++		CloseHandle(s_tv_thread);
++		s_tv_thread = NULL;
++	}
++	if (s_tv_event) {
++		CloseHandle(s_tv_event);
++		s_tv_event = NULL;
++	}
++	EnterCriticalSection(&s_tv_lock);
++	s_tv_pending = -1;
++	for (int i = 0; i < TV_SLOTS; i++)
++		s_tv_slots[i].busy = false;
++	LeaveCriticalSection(&s_tv_lock);
++	if (s_tv_shm_ptr) {
++		UnmapViewOfFile(s_tv_shm_ptr);
++		s_tv_shm_ptr = NULL;
++	}
++	if (s_tv_shm) {
++		CloseHandle(s_tv_shm);
++		s_tv_shm = NULL;
++	}
++	s_tv_shm_failed = 0;
++}
++
++void tv_output_hide_window(HWND hwnd)
++{
++	if (!hwnd || !tv_output_enabled())
++		return;
++	if (IsWindowVisible(hwnd))
++		ShowWindow(hwnd, SW_HIDE);
++}
++
++void tv_output_capture(HWND hwnd)
++{
++	if (!hwnd || !tv_output_enabled())
++		return;
++	const ULONGLONG now = GetTickCount64();
++	if (s_tv_last_ms && now - s_tv_last_ms < TV_OUT_MIN_INTERVAL_MS)
++		return;
++	RECT rc;
++	if (!GetClientRect(hwnd, &rc))
++		return;
++	const int ww = rc.right - rc.left;
++	const int wh = rc.bottom - rc.top;
++	if (ww <= 0 || wh <= 0 || ww > 4096 || wh > 4096)
++		return;
++	const size_t need = (size_t)ww * (size_t)wh * 4;
++
++	if (!tv_worker_start())
++		return;
++
++	int slot = -1;
++	EnterCriticalSection(&s_tv_lock);
++	for (int i = 0; i < TV_SLOTS; i++) {
++		const int idx = (s_tv_next_slot + i) % TV_SLOTS;
++		if (!s_tv_slots[idx].busy) {
++			slot = idx;
++			s_tv_slots[idx].busy = true;
++			s_tv_next_slot = (idx + 1) % TV_SLOTS;
++			break;
++		}
++	}
++	LeaveCriticalSection(&s_tv_lock);
++	if (slot < 0)
++		return;
++
++	TvSlot &job = s_tv_slots[slot];
++	if (job.cap < need) {
++		unsigned char *nb = (unsigned char *)realloc(job.buf, need);
++		if (!nb) {
++			EnterCriticalSection(&s_tv_lock);
++			job.busy = false;
++			LeaveCriticalSection(&s_tv_lock);
++			return;
++		}
++		job.buf = nb;
++		job.cap = need;
++	}
++	s_tv_last_ms = now;
++
++	GLint old_read_fbo = 0;
++	GLint old_read_buffer = GL_BACK;
++	GLint old_align = 4;
++	GLint old_row_length = 0;
++	ptrGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &old_read_fbo);
++	ptrGetIntegerv(GL_READ_BUFFER, &old_read_buffer);
++	ptrGetIntegerv(GL_PACK_ALIGNMENT, &old_align);
++	ptrGetIntegerv(GL_PACK_ROW_LENGTH, &old_row_length);
++	ptrBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
++	ptrReadBuffer(GL_FRONT);
++	ptrPixelStorei(GL_PACK_ALIGNMENT, 1);
++	ptrPixelStorei(GL_PACK_ROW_LENGTH, 0);
++	ptrReadPixels(0, 0, ww, wh, GL_RGBA, GL_UNSIGNED_BYTE, job.buf);
++	ptrPixelStorei(GL_PACK_ALIGNMENT, old_align);
++	ptrPixelStorei(GL_PACK_ROW_LENGTH, old_row_length);
++	ptrReadBuffer((GLenum)old_read_buffer);
++	ptrBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)old_read_fbo);
++
++	job.ww = ww;
++	job.wh = wh;
++	EnterCriticalSection(&s_tv_lock);
++	if (s_tv_pending >= 0)
++		s_tv_slots[s_tv_pending].busy = false;
++	s_tv_pending = slot;
++	LeaveCriticalSection(&s_tv_lock);
++	if (s_tv_event)
++		SetEvent(s_tv_event);
++}
+diff --git a/src/Graphics/OpenGLContext/windows/TVOutput.h b/src/Graphics/OpenGLContext/windows/TVOutput.h
+new file mode 100644
+index 0000000..7a5b55f
+--- /dev/null
++++ b/src/Graphics/OpenGLContext/windows/TVOutput.h
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include <windows.h>
++
++// PS2VI direct TV output: finished OpenGL frames go to Local\PS2VI-TV shared
++// memory (with a tv-live.rgba fallback) instead of a captured window.
++bool tv_output_enabled(void);
++void tv_output_hide_window(HWND hwnd);
++void tv_output_capture(HWND hwnd);
++void tv_output_stop(void);
+diff --git a/src/Graphics/OpenGLContext/windows/WindowsWGL.cpp b/src/Graphics/OpenGLContext/windows/WindowsWGL.cpp
+index 690b9ae..5de8807 100644
+--- a/src/Graphics/OpenGLContext/windows/WindowsWGL.cpp
++++ b/src/Graphics/OpenGLContext/windows/WindowsWGL.cpp
+@@ -1,4 +1,5 @@
+ #include "WindowsWGL.h"
++#include "TVOutput.h"
+ #include <Config.h>
+ #include <GLideN64.h>
+ #include <Graphics/OpenGLContext/GLFunctions.h>
+@@ -106,11 +107,13 @@ bool WindowsWGL::start()
+ 		}
+ 	}
+ 
++	tv_output_hide_window(hWnd);
+ 	return true;
+ }
+ 
+ void WindowsWGL::stop()
+ {
++	tv_output_stop();
+ 	wglMakeCurrent(NULL, NULL);
+ 
+ 	if (hRC != NULL) {
+@@ -126,8 +129,10 @@ void WindowsWGL::stop()
+ 
+ void WindowsWGL::swapBuffers()
+ {
++	tv_output_hide_window(hWnd);
+ 	if (hDC == NULL)
+ 		SwapBuffers(wglGetCurrentDC());
+ 	else
+ 		SwapBuffers(hDC);
++	tv_output_capture(hWnd);
+ }
+diff --git a/src/Log.cpp b/src/Log.cpp
+index 557fc79..9748d20 100644
+--- a/src/Log.cpp
++++ b/src/Log.cpp
+@@ -12,6 +12,7 @@
+ #include <iomanip>
+ #include <fstream>
+ #include <ctime>
++#include <chrono>
+ 
+ std::mutex g_logMutex;
+ std::wofstream fileOutput;

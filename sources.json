@@ -1,0 +1,75 @@
+{
+  "emulatorfixes": {
+    "name": "Jason's Arcade Emulator Fixes",
+    "version": "2026-12-17",
+    "url": "",
+    "file": "Jasons-Arcade-Emulator-Fixes.zip",
+    "sha256": ""
+  },
+  "emulators": {
+    "ps2": {
+      "name": "PCSX2",
+      "version": "2.8.2",
+      "url": "https://github.com/PCSX2/pcsx2/releases/download/v2.8.2/pcsx2-v2.8.2-windows-x64-Qt.7z",
+      "file": "pcsx2-v2.8.2-windows-x64-Qt.7z",
+      "sha256": "7dfc829ca1994cc1045ac49f05e39b6cf968b72e6a374c40e05c2a2b4ac200b4",
+      "exe": "pcsx2-qt.exe"
+    },
+    "ps2tv": {
+      "name": "PS2TV PCSX2 build",
+      "version": "2.8.2-tv",
+      "url": "",
+      "file": "PS2TV-2.8.2-tv.zip",
+      "sha256": "",
+      "exe": "pcsx2-qt.exe"
+    },
+    "dolphin": {
+      "name": "Dolphin",
+      "version": "2609b",
+      "url": "https://dl.dolphin-emu.org/releases/2609b/dolphin-2609b-x64.7z",
+      "file": "dolphin-2609b-x64.7z",
+      "sha256": "926eb7594d885b4fba8fd9807058d90618efab4b3d75d1ef297022ba14925133",
+      "exe": "Dolphin.exe"
+    },
+    "xbox": {
+      "name": "Xemu",
+      "version": "0.8.141",
+      "url": "https://github.com/xemu-project/xemu/releases/download/v0.8.141/xemu-0.8.141-windows-x86_64.zip",
+      "file": "xemu-0.8.141-windows-x86_64.zip",
+      "sha256": "41e17e305b5b3e80d3a6d4336000077b362a2e38689684fd682a87090682a1c5",
+      "exe": "xemu.exe"
+    },
+    "n64": {
+      "name": "Project64",
+      "version": "3.0.1",
+      "url": "https://www.pj64-emu.com/file/project64-3-0-1-5664-2df3434/",
+      "file": "project64-3.0.1.zip",
+      "sha256": "f8be471f105e844e32589d21f3c1ee466d5ff4d93b8b7aff69e1badf511faf7f",
+      "exe": "Project64.exe"
+    }
+  },
+  "ps2bios": {
+    "name": "PS2 BIOS pack",
+    "url": "https://sourceforge.net/projects/ps2-bios/files/Play%20Station%202%20Bios.zip/download",
+    "file": "PlayStation2Bios.zip",
+    "sha256": "0576b24d6df917d1e6b5e7dfb19b7c84f15e69dfe4e80a23b92a9f55a9499486",
+    "entry": "scph39001.bin",
+    "entry_sha256": "f4c948e61a291d4b3f92a141e550cf8357204287a31ff784caccbedaef910c9d"
+  },
+  "xboxfiles": {
+    "name": "Xbox emulator files pack",
+    "url": "https://github.com/K3V1991/Xbox-Emulator-Files/releases/download/v1/Xbox-Emulator-Files.zip",
+    "file": "Xbox-Emulator-Files.zip",
+    "sha256": "a74b9e36cf24aa392d2410475cbe41947789007ac6a152a20d4b1244ff1506c7",
+    "mcpx": { "entry": "mcpx/mcpx_1.0.bin", "sha256": "e99e3a772bf5f5d262786aee895664eb96136196e37732fe66e14ae062f20335" },
+    "flash": { "entry": "bios/Complex_4627.bin", "sha256": "34f1c8ded59116436065783f8ad2ef0939df3cbfc76277ec9e5c41bf9ccb93cd" },
+    "hdd": { "entry": "hdd/xbox_hdd.qcow2", "sha256": "576d11469fb9133ac5cf25f563ba667519c6a8f4a1997408fd4e3878e6a9ec29" }
+  },
+  "python": {
+    "version": "3.12.10",
+    "url": "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip",
+    "file": "python-3.12.10-embed-amd64.zip",
+    "sha256": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+    "get_pip_url": "https://bootstrap.pypa.io/get-pip.py"
+  }
+}

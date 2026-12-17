@@ -1,0 +1,97 @@
+# Credits and licences
+
+## bbc-mods
+
+The files in `modfiles\` and the TV-mod changes come from **bbc-mods**:
+
+- Project: <https://github.com/fxceless/bbc-mods>
+- Base commit for the TV mod source patch: `772501c` (Custom Radio v0.7.8 line)
+- Licence: GNU General Public License, version 3 or later. Full text: `LICENSE-GPL-3.0.txt` and `extras\bbc-mods\LICENSE-bbc-mods.txt`.
+
+| File | What it is |
+| --- | --- |
+| `modfiles\xinput1_4.dll` | Universal loader proxy. For Vodka it goes in the game root; for Larp it goes in `bin\`. |
+| `modfiles\bbc_mods.dll` | Mod loader. For Vodka it goes in the game root; for Larp it goes in `bin\`. |
+| `modfiles\mods\custom_radio.dll` | Custom Radio with the TV changes (`TV-App.txt`, TV arcade frames, launch tile, dynamic-resolution live picture up to 3840x2160, keyboard Arcade hotkey, and game pause while the arcade or emulator is open on the TV page). Built from the patched source below. |
+
+SHA-256 of the included mod files:
+
+- `xinput1_4.dll`: `d04c3cff298fedc6443cb8486bfea9fc3b29e34f5562196eb3334f10360263d6`
+- `bbc_mods.dll`: `4b326cb8d7d2e894f6126b8e2a67e0f8e94a252dacba2b4ad6e0b8d87a316c02`
+- `custom_radio.dll`: `2ae3155151c0948a8db95d15b60e594615cf2493eb36876b4dac35b358408625`
+
+The TV changes are in `extras\bbc-mods\bbc-mods-tv-mod.patch`. It applies to bbc-mods commit `772501c` in `mods/custom-radio/src` and adds `pad.rs` and `tv.rs` plus small changes in `icons.rs`, `lib.rs`, and `radio.rs`. To build the same DLL:
+
+1. Check out bbc-mods commit `772501c`.
+2. Apply `extras\bbc-mods\bbc-mods-tv-mod.patch` to the bbc-mods repository root.
+3. Run `cargo build --release --manifest-path mods/custom-radio/Cargo.toml`.
+4. Use `mods/custom-radio/target/release/custom_radio.dll` as `mods\custom_radio.dll`.
+
+Source for this build: the bbc-mods project at <https://github.com/fxceless/bbc-mods>, plus the included patch. If you need the changed sources another way, open an issue on this project.
+
+The arcade and TV frame protocol are designed for the TV mod interface described above.
+
+## PCSX2
+
+- Project: <https://pcsx2.net/> / <https://github.com/PCSX2/pcsx2>
+- Licence: GNU GPL v3 or later (PCSX2 source headers use `GPL-3.0+`).
+- Installed version: official PCSX2 v2.8.2 Windows x64 Qt build, downloaded from the PCSX2 GitHub release.
+  - URL: `https://github.com/PCSX2/pcsx2/releases/download/v2.8.2/pcsx2-v2.8.2-windows-x64-Qt.7z`
+  - SHA-256: `7dfc829ca1994cc1045ac49f05e39b6cf968b72e6a374c40e05c2a2b4ac200b4`
+
+The optional PS2TV patch is included in `extras\ps2tv\pcsx2-tv-picture.patch`. It adds the shared-memory/file TV picture output and hides the emulator windows in `-nogui` mode. It applies on top of PCSX2 tag `v2.8.2`. This patch is distributed under GPL-3.0-or-later, matching PCSX2. The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched PS2TV build and its source patch; Setup downloads the official PCSX2 archive and applies the fix automatically. If a PS2TV release asset is configured in `sources.json`, Setup can also download that standalone build.
+
+## Project64
+
+- Project: <https://www.pj64-emu.com/>
+- Installed version: Project64 3.0.1 (Zip), downloaded from the official Project64 download page.
+  - URL: `https://www.pj64-emu.com/file/project64-3-0-1-5664-2df3434/`
+  - SHA-256: `f8be471f105e844e32589d21f3c1ee466d5ff4d93b8b7aff69e1badf511faf7f`
+
+The portable settings templates in `config\` are based on the working Project64 configuration (N-Rage XInput and GLideN64). Project64 and its bundled plugins keep their own licences; no Project64 files are included in this repository.
+
+### GLideN64 TV plugin patch
+
+- Project: <https://github.com/gonetz/GLideN64>
+- Licence: GNU General Public License version 2 (see `LICENSE` in the GLideN64 source).
+- Base commit: `c36ffa97f7f6780de395cdfe1ce6735cf590b204` (`c36ffa9`), the revision bundled with Project64 3.0.1.5664-2df3434.
+
+The optional patch `extras\project64-tv\gliden64-tv.patch` adds the shared-memory/file TV picture output to GLideN64's Windows OpenGL display window. It is distributed under GPL-2.0, matching GLideN64. The patch applies to the GLideN64 source at that commit and builds the 32-bit Zilmar plugin (`GLideN64.dll`). See `extras\project64-tv\README.md` for build steps. The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched `GLideN64.dll` and its source patch.
+
+## Xemu
+
+- Project: <https://xemu.app/> / <https://github.com/xemu-project/xemu>
+- Licence: GNU GPL v2 (see the `LICENSE.txt` included in the downloaded archive).
+- Installed version: Xemu v0.8.141 Windows x86_64, downloaded from the official Xemu GitHub release.
+  - URL: `https://github.com/xemu-project/xemu/releases/download/v0.8.141/xemu-0.8.141-windows-x86_64.zip`
+  - SHA-256: `41e17e305b5b3e80d3a6d4336000077b362a2e38689684fd682a87090682a1c5`
+
+The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched `xemu.exe`, its runtime DLLs, and its source patch; Setup downloads the official Xemu release and applies the fix automatically.
+
+## Dolphin
+
+- Project: <https://dolphin-emu.org/> / <https://github.com/dolphin-emu/dolphin>
+- Licence: GNU GPL v2 or later (see the Dolphin licences in its distribution).
+- Installed version: Dolphin 2609b x64, downloaded from the official Dolphin release.
+  - URL: `https://dl.dolphin-emu.org/releases/2609b/dolphin-2609b-x64.7z`
+  - SHA-256: `926eb7594d885b4fba8fd9807058d90618efab4b3d75d1ef297022ba14925133`
+
+The optional Dolphin TV patch is included in `extras\dolphin-tv\dolphin-tv-picture.patch`. It renders the finished post-processed picture into 2560x1440 shared-memory frames with the same shadow-only contrast curve as the other TV builds. The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched `Dolphin.exe` and its source patch; Setup downloads the official Dolphin release and applies the fix automatically.
+
+## Python
+
+The optional portable runtime is Python 3.12.10 embeddable amd64 from <https://www.python.org/>:
+
+- URL: `https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip`
+- SHA-256: `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3`
+
+The arcade uses these PyPI packages, installed into the portable runtime if needed:
+
+- NumPy 2.2.6 (BSD-3-Clause)
+- Pillow 12.3.0 (MIT-CMU)
+- opencv-python 5.1.0.95 (Apache-2.0)
+- windows-capture 2.0.1 (MIT)
+
+## Project scripts and assets
+
+The scripts, config templates, arcade code, and arcade media in this repository are provided to set up and run Jason's Arcade on your own PC. They call third-party emulators and mods that keep their own licences. This project ships no game files, BIOS files, Xbox hard-drive images, or copyrighted cover art.

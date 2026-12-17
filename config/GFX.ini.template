@@ -1,0 +1,8 @@
+[Enhancements]
+PostProcessingShader =
+[Hardware]
+VSync = True
+[Settings]
+InternalResolution = 4
+[Hacks]
+ImmediateXFBEnable = True

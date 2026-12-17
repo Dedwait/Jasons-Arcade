@@ -1,0 +1,459 @@
+diff --git a/Source/Core/VideoCommon/FrameDumper.cpp b/Source/Core/VideoCommon/FrameDumper.cpp
+index 8bb9883..2c6b3a4 100644
+--- a/Source/Core/VideoCommon/FrameDumper.cpp
++++ b/Source/Core/VideoCommon/FrameDumper.cpp
+@@ -3,9 +3,26 @@
+ 
+ #include "VideoCommon/FrameDumper.h"
+ 
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
+ #include "Common/Assert.h"
+ #include "Common/FileUtil.h"
+ #include "Common/Image.h"
++#include "Common/Logging/Log.h"
+ 
+ #include "Core/Config/GraphicsSettings.h"
+ #include "Core/Config/MainSettings.h"
+@@ -20,6 +37,136 @@
+ // The video encoder needs the image to be a multiple of x samples.
+ static constexpr int VIDEO_ENCODER_LCM = 4;
+ 
++// PS2VI direct TV output: the picture goes straight to the TV mod through shared memory,
++// with no window capture. Header: 0 magic, 4 width, 8 height, 12 frame counter, 16 format
++// (0 = RGBA), 64 pixels. The frame is rendered through Dolphin's post-processing first.
++namespace
++{
++constexpr int TV_OUT_WIDTH = 2560;
++constexpr int TV_OUT_HEIGHT = 1440;
++constexpr float TV_OUT_CONTRAST = 0.35f;  // deepen shadows and midtones, keep highlights clean
++std::array<u8, 256> s_tv_brightness_lut;
++bool s_tv_brightness_lut_ready = false;
++constexpr u32 TV_SHM_MAGIC = 0x54563250;  // "P2VT"
++constexpr u32 TV_SHM_HEADER = 64;
++constexpr auto TV_OUT_MIN_INTERVAL = std::chrono::milliseconds(33);
++constexpr u32 TV_FILE_EVERY = 16;  // about 2 files a second; shared memory is the live path
++
++#ifdef _WIN32
++HANDLE s_tv_shm = nullptr;
++u8* s_tv_shm_ptr = nullptr;
++bool s_tv_shm_failed = false;
++#endif
++u32 s_tv_shm_seq = 0;
++
++bool TVOutOff()
++{
++  static const bool off = []() {
++    const char* env = std::getenv("PS2VI_TV_OFF");
++    return env && *env && *env != '0';
++  }();
++  return off;
++}
++
++const char* TVOutFile()
++{
++  const char* env = std::getenv("PS2VI_TV_OUT");
++  return (env && *env) ? env : nullptr;
++}
++
++u8* TVSharedEnsure()
++{
++#ifdef _WIN32
++  if (s_tv_shm_ptr)
++    return s_tv_shm_ptr;
++  if (s_tv_shm_failed)
++    return nullptr;
++
++  const DWORD size = TV_SHM_HEADER + (TV_OUT_WIDTH * TV_OUT_HEIGHT * 4);
++  s_tv_shm = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size,
++                                L"Local\\PS2VI-TV");
++  if (!s_tv_shm)
++  {
++    s_tv_shm_failed = true;
++    ERROR_LOG_FMT(VIDEO, "PS2VI: could not make the TV shared memory (error {})", GetLastError());
++    return nullptr;
++  }
++  s_tv_shm_ptr = static_cast<u8*>(MapViewOfFile(s_tv_shm, FILE_MAP_ALL_ACCESS, 0, 0, size));
++  if (!s_tv_shm_ptr)
++  {
++    s_tv_shm_failed = true;
++    ERROR_LOG_FMT(VIDEO, "PS2VI: could not map the TV shared memory (error {})", GetLastError());
++    return nullptr;
++  }
++  INFO_LOG_FMT(VIDEO, "PS2VI: the TV picture goes to shared memory Local\\PS2VI-TV ({}x{})",
++               TV_OUT_WIDTH, TV_OUT_HEIGHT);
++  return s_tv_shm_ptr;
++#else
++  return nullptr;
++#endif
++}
++
++void TVWriteFile(const u8* rgba)
++{
++  const char* path = TVOutFile();
++  if (!path)
++    return;
++  if (std::FILE* fp = std::fopen(path, "wb"))
++  {
++    const u32 header[2] = {TV_OUT_WIDTH, TV_OUT_HEIGHT};
++    std::fwrite(header, sizeof(header), 1, fp);
++    std::fwrite(rgba, static_cast<size_t>(TV_OUT_WIDTH) * TV_OUT_HEIGHT * 4, 1, fp);
++    std::fclose(fp);
++  }
++}
++
++void TVPublish(const u8* src, int width, int height, int stride)
++{
++  if (width != TV_OUT_WIDTH || height != TV_OUT_HEIGHT || stride <= 0)
++    return;
++  u8* const block = TVSharedEnsure();
++  if (!block)
++    return;
++
++  if (!s_tv_brightness_lut_ready)
++  {
++    for (int i = 0; i < 256; i++)
++    {
++      const float x = static_cast<float>(i) / 255.0f;
++      const float y = x - TV_OUT_CONTRAST * x * std::pow(1.0f - x, 3.0f);
++      s_tv_brightness_lut[i] = static_cast<u8>(std::min(255.0f, 255.0f * y));
++    }
++    s_tv_brightness_lut_ready = true;
++  }
++
++  u8* const dst = block + TV_SHM_HEADER;
++  const size_t row_bytes = static_cast<size_t>(TV_OUT_WIDTH) * 4;
++  for (int y = 0; y < TV_OUT_HEIGHT; y++)
++  {
++    const u8* const src_row = src + static_cast<size_t>(y) * stride;
++    u8* const dst_row = dst + static_cast<size_t>(y) * row_bytes;
++    for (size_t x = 0; x < row_bytes; x += 4)
++    {
++      dst_row[x + 0] = s_tv_brightness_lut[src_row[x + 0]];
++      dst_row[x + 1] = s_tv_brightness_lut[src_row[x + 1]];
++      dst_row[x + 2] = s_tv_brightness_lut[src_row[x + 2]];
++      dst_row[x + 3] = 255;
++    }
++  }
++
++  *reinterpret_cast<u32*>(block + 4) = TV_OUT_WIDTH;
++  *reinterpret_cast<u32*>(block + 8) = TV_OUT_HEIGHT;
++  *reinterpret_cast<u32*>(block + 16) = 0;
++  *reinterpret_cast<u32*>(block + 0) = TV_SHM_MAGIC;
++  std::atomic_thread_fence(std::memory_order_release);
++  const u32 seq = ++s_tv_shm_seq;
++  *reinterpret_cast<volatile u32*>(block + 12) = seq;
++
++  if ((seq % TV_FILE_EVERY) == 1)
++    TVWriteFile(dst);
++}
++}  // namespace
++
+ static bool DumpFrameToPNG(const FrameData& frame, const std::string& file_name)
+ {
+   return Common::ConvertRGBAToRGBAndSavePNG(file_name, frame.data, frame.width, frame.height,
+@@ -29,13 +176,18 @@ static bool DumpFrameToPNG(const FrameData& frame, const std::string& file_name)
+ 
+ FrameDumper::FrameDumper()
+ {
+-  m_frame_end_handle =
+-      GetVideoEvents().after_frame_event.Register([this](Core::System&) { FlushFrameDump(); });
++  m_frame_end_handle = GetVideoEvents().after_frame_event.Register([this](Core::System&) {
++    FlushFrameDump();
++    FlushTVOutput();
++  });
+ }
+ 
+ FrameDumper::~FrameDumper()
+ {
++  FlushTVOutput();
+   ShutdownFrameDumping();
++  m_tv_readback_texture.reset();
++  m_tv_output_texture.reset();
+ }
+ 
+ void FrameDumper::DumpCurrentFrame(const AbstractTexture* src_texture,
+@@ -356,6 +508,62 @@ bool FrameDumper::IsFrameDumping() const
+   return false;
+ }
+ 
++bool FrameDumper::IsTVOutputEnabled() const
++{
++  return !TVOutOff() && TVOutFile() != nullptr;
++}
++
++void FrameDumper::SubmitTVFrame(const AbstractTexture* texture)
++{
++  if (!texture)
++    return;
++  const TextureConfig config(TV_OUT_WIDTH, TV_OUT_HEIGHT, 1, 1, 1, AbstractTextureFormat::RGBA8,
++                             0, AbstractTextureType::Texture_2DArray);
++  if (!m_tv_readback_texture)
++    m_tv_readback_texture = g_gfx->CreateStagingTexture(StagingTextureType::Readback, config);
++  if (!m_tv_output_texture)
++    m_tv_output_texture = g_gfx->CreateStagingTexture(StagingTextureType::Readback, config);
++  if (!m_tv_readback_texture || !m_tv_output_texture)
++    return;
++
++  m_tv_readback_texture->CopyFromTexture(texture, texture->GetRect(), 0, 0,
++                                         m_tv_readback_texture->GetRect());
++  m_tv_frame_pending = true;
++}
++
++void FrameDumper::FlushTVOutput()
++{
++  if (!m_tv_frame_pending || !m_tv_readback_texture || !m_tv_output_texture)
++    return;
++
++  std::swap(m_tv_output_texture, m_tv_readback_texture);
++  auto& output = m_tv_output_texture;
++  output->Flush();
++  if (output->Map())
++  {
++    const u8* const mapped = reinterpret_cast<const u8*>(output->GetMappedPointer());
++    TVPublish(mapped, output->GetConfig().width, output->GetConfig().height,
++              static_cast<int>(output->GetMappedStride()));
++    output->Unmap();
++  }
++  else
++  {
++    ERROR_LOG_FMT(VIDEO, "Failed to map texture for TV output.");
++  }
++
++  m_tv_frame_pending = false;
++}
++
++bool FrameDumper::ShouldCaptureTVFrame() const
++{
++  static auto last_capture = std::chrono::steady_clock::time_point{};
++  const auto now = std::chrono::steady_clock::now();
++  if (last_capture.time_since_epoch().count() != 0 && now - last_capture < TV_OUT_MIN_INTERVAL)
++    return false;
++  last_capture = now;
++  return true;
++}
++
+ int FrameDumper::GetRequiredResolutionLeastCommonMultiple() const
+ {
+   if (Config::Get(Config::MAIN_MOVIE_DUMP_FRAMES))
+diff --git a/Source/Core/VideoCommon/FrameDumper.h b/Source/Core/VideoCommon/FrameDumper.h
+index abf3bac..340e5ab 100644
+--- a/Source/Core/VideoCommon/FrameDumper.h
++++ b/Source/Core/VideoCommon/FrameDumper.h
+@@ -33,6 +33,10 @@ public:
+   void SaveScreenshot(std::string filename);
+ 
+   bool IsFrameDumping() const;
++  bool IsTVOutputEnabled() const;
++  bool ShouldCaptureTVFrame() const;
++  void SubmitTVFrame(const AbstractTexture* texture);
++  void FlushTVOutput();
+   int GetRequiredResolutionLeastCommonMultiple() const;
+ 
+   void DoState(PointerWrap& p);
+@@ -85,6 +89,10 @@ private:
+   std::unique_ptr<AbstractStagingTexture> m_frame_dump_output_texture;
+   // Set when readback texture holds a frame that needs to be dumped.
+   bool m_frame_dump_needs_flush = false;
++  // TV output readback and publish buffers.
++  std::unique_ptr<AbstractStagingTexture> m_tv_readback_texture;
++  std::unique_ptr<AbstractStagingTexture> m_tv_output_texture;
++  bool m_tv_frame_pending = false;
+   // Set when thread is processing output texture.
+   bool m_frame_dump_frame_running = false;
+ 
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f3..3526701 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -14,7 +14,9 @@
+ #include "InputCommon/ControllerInterface/ControllerInterface.h"
+ 
+ #include "Present.h"
++#include "VideoCommon/AbstractFramebuffer.h"
+ #include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AbstractTexture.h"
+ #include "VideoCommon/FrameDumper.h"
+ #include "VideoCommon/FramebufferManager.h"
+ #include "VideoCommon/OnScreenUI.h"
+@@ -28,6 +30,9 @@ std::unique_ptr<VideoCommon::Presenter> g_presenter;
+ 
+ namespace VideoCommon
+ {
++constexpr int TV_TARGET_WIDTH = 2560;
++constexpr int TV_TARGET_HEIGHT = 1440;
++
+ // Stretches the native/internal analog resolution aspect ratio from ~4:3 to ~16:9
+ static float SourceAspectRatioToWidescreen(float source_aspect)
+ {
+@@ -753,6 +758,16 @@ void Presenter::UpdateDrawRectangle()
+   // This also doesn't handle the image cropping settings.
+   g_controller_interface.SetAspectRatioAdjustment(draw_aspect_ratio / win_aspect_ratio);
+ 
++  m_target_rectangle = ComputeDrawRectangle(m_backbuffer_width, m_backbuffer_height, draw_aspect_ratio);
++}
++
++MathUtil::Rectangle<int> Presenter::ComputeDrawRectangle(int win_width, int win_height,
++                                                       float draw_aspect_ratio) const
++{
++  const float win_width_f = static_cast<float>(win_width);
++  const float win_height_f = static_cast<float>(win_height);
++  const float win_aspect_ratio = win_width_f / win_height_f;
++
+   float draw_width = draw_aspect_ratio;
+   float draw_height = 1;
+ 
+@@ -764,18 +779,18 @@ void Presenter::UpdateDrawRectangle()
+   if (win_aspect_ratio >= crop_aspect_ratio)
+   {
+     // the window is flatter than the picture
+-    draw_width *= win_height / crop_height;
+-    crop_width *= win_height / crop_height;
+-    draw_height *= win_height / crop_height;
+-    crop_height = win_height;
++    draw_width *= win_height_f / crop_height;
++    crop_width *= win_height_f / crop_height;
++    draw_height *= win_height_f / crop_height;
++    crop_height = win_height_f;
+   }
+   else
+   {
+     // the window is skinnier than the picture
+-    draw_width *= win_width / crop_width;
+-    draw_height *= win_width / crop_width;
+-    crop_height *= win_width / crop_width;
+-    crop_width = win_width;
++    draw_width *= win_width_f / crop_width;
++    draw_height *= win_width_f / crop_width;
++    crop_height *= win_width_f / crop_width;
++    crop_width = win_width_f;
+   }
+ 
+   int int_draw_width;
+@@ -798,8 +813,8 @@ void Presenter::UpdateDrawRectangle()
+         TryToSnapToXFBSize(int_draw_width, int_draw_height, rect.GetWidth(), rect.GetHeight());
+       }
+       // We can't draw something bigger than the window, it will crop
+-      int_draw_width = std::min(int_draw_width, static_cast<int>(win_width));
+-      int_draw_height = std::min(int_draw_height, static_cast<int>(win_height));
++      int_draw_width = std::min(int_draw_width, win_width);
++      int_draw_height = std::min(int_draw_height, win_height);
+     }
+   }
+   else
+@@ -809,10 +824,57 @@ void Presenter::UpdateDrawRectangle()
+     int_draw_height = rect.GetHeight();
+   }
+ 
+-  m_target_rectangle.left = static_cast<int>(std::round(win_width / 2.0 - int_draw_width / 2.0));
+-  m_target_rectangle.top = static_cast<int>(std::round(win_height / 2.0 - int_draw_height / 2.0));
+-  m_target_rectangle.right = m_target_rectangle.left + int_draw_width;
+-  m_target_rectangle.bottom = m_target_rectangle.top + int_draw_height;
++  MathUtil::Rectangle<int> rect;
++  rect.left = static_cast<int>(std::round(win_width_f / 2.0 - int_draw_width / 2.0));
++  rect.top = static_cast<int>(std::round(win_height_f / 2.0 - int_draw_height / 2.0));
++  rect.right = rect.left + int_draw_width;
++  rect.bottom = rect.top + int_draw_height;
++  return rect;
++}
++
++bool Presenter::EnsureTVTarget()
++{
++  if (m_tv_texture && m_tv_framebuffer)
++    return true;
++
++  const TextureConfig config(TV_TARGET_WIDTH, TV_TARGET_HEIGHT, 1, 1, 1,
++                             AbstractTextureFormat::RGBA8, AbstractTextureFlag_RenderTarget,
++                             AbstractTextureType::Texture_2DArray);
++  m_tv_texture = g_gfx->CreateTexture(config, "TV output target");
++  if (!m_tv_texture)
++    return false;
++  m_tv_framebuffer = g_gfx->CreateFramebuffer(m_tv_texture.get(), nullptr);
++  if (!m_tv_framebuffer)
++  {
++    m_tv_texture.reset();
++    return false;
++  }
++  return true;
++}
++
++void Presenter::RenderTVFrame()
++{
++  if (!g_frame_dumper->IsTVOutputEnabled() || !g_frame_dumper->ShouldCaptureTVFrame())
++    return;
++  if (!m_xfb_entry || !m_post_processor || !g_gfx->SupportsUtilityDrawing())
++    return;
++  if (!EnsureTVTarget())
++    return;
++
++  const MathUtil::Rectangle<int> saved_target = m_target_rectangle;
++  m_target_rectangle =
++      ComputeDrawRectangle(TV_TARGET_WIDTH, TV_TARGET_HEIGHT, CalculateDrawAspectRatio());
++  MathUtil::Rectangle<int> target_rc = m_target_rectangle;
++  MathUtil::Rectangle<int> source_rc = AdjustForCustomCrop(m_xfb_rect);
++  AdjustRectanglesToFitBounds(&target_rc, &source_rc, TV_TARGET_WIDTH, TV_TARGET_HEIGHT);
++  m_target_rectangle = target_rc;
++
++  AbstractFramebuffer* const previous_framebuffer = g_gfx->GetCurrentFramebuffer();
++  g_gfx->SetAndClearFramebuffer(m_tv_framebuffer.get(), ClearColor{0.0f, 0.0f, 0.0f, 1.0f});
++  RenderXFBToScreen(target_rc, m_xfb_entry->texture.get(), source_rc);
++  g_frame_dumper->SubmitTVFrame(m_tv_texture.get());
++  g_gfx->SetFramebuffer(previous_framebuffer);
++  m_target_rectangle = saved_target;
+ }
+ 
+ std::tuple<float, float> Presenter::ScaleToDisplayAspectRatio(const int width, const int height,
+@@ -945,6 +1007,7 @@ void Presenter::Present(PresentInfo* present_info)
+     AdjustRectanglesToFitBounds(&render_target_rc, &render_source_rc, m_backbuffer_width,
+                                 m_backbuffer_height);
+     RenderXFBToScreen(render_target_rc, m_xfb_entry->texture.get(), render_source_rc);
++    RenderTVFrame();
+   }
+ 
+   if (m_onscreen_ui)
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 91ba870..a434f54 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -16,6 +16,7 @@
+ #include <mutex>
+ #include <tuple>
+ 
++class AbstractFramebuffer;
+ class AbstractTexture;
+ struct SurfaceInfo;
+ enum class DolphinKey;
+@@ -115,6 +116,10 @@ private:
+   bool FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks);
+ 
+   void ProcessFrameDumping(u64 ticks) const;
++  void RenderTVFrame();
++  bool EnsureTVTarget();
++  MathUtil::Rectangle<int> ComputeDrawRectangle(int win_width, int win_height,
++                                                float draw_aspect_ratio) const;
+ 
+   void OnBackBufferSizeChanged();
+ 
+@@ -164,6 +169,8 @@ private:
+ 
+   std::unique_ptr<VideoCommon::PostProcessing> m_post_processor;
+   std::unique_ptr<VideoCommon::OnScreenUI> m_onscreen_ui;
++  std::unique_ptr<AbstractTexture> m_tv_texture;
++  std::unique_ptr<AbstractFramebuffer> m_tv_framebuffer;
+ 
+   u64 m_frame_count = 0;
+   u64 m_present_count = 0;

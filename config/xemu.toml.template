@@ -1,0 +1,32 @@
+[general]
+show_welcome = false
+games_dir = {{ROMS_XBOX}}
+
+[input]
+background_input_capture = true
+
+[input.bindings]
+port1_driver = 'usb-xbox-gamepad'
+port1 = '{{PORT1}}'
+
+[display.quality]
+surface_scale = 3
+
+[display.window]
+startup_size = '2560x1440'
+last_width = 2560
+last_height = 1440
+
+[display.ui]
+aspect_ratio = '16x9'
+scale = 2
+auto_scale = false
+
+[display.debug.video]
+advanced_tree_state = true
+
+[sys.files]
+bootrom_path = {{BOOTROM}}
+flashrom_path = {{FLASHROM}}
+eeprom_path = {{EEPROM}}
+hdd_path = {{HDD}}

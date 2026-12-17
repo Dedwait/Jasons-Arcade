@@ -1,0 +1,32 @@
+[Plugin]
+Audio Dll Ver=Project64 audio plugin: 3.0.1.5664-2df3434
+Controller Dll=Input\PJ64_NRage.dll
+Controller Dll Ver=N-Rage For Project64: 3.0.1.5664-2df3434
+Graphics Dll Default=GFX\GLideN64\GLideN64.dll
+Graphics Dll Ver=GLideN64 rev.c36ffa9
+RSP Dll Ver=RSP plugin 3.0.1.5664-2df3434
+
+[Settings]
+Show Status Bar=false
+Current Language=English
+Version-49R=2
+
+[Game Directory]
+Directory={{ROMS_N64}}
+Use Selected=1
+
+[Recent Dir]
+Recent Dir 0={{ROMS_N64}}\
+
+[Recent File]
+Recent Rom 0=
+
+[Main Window]
+Left=0
+Top=0
+
+[Rom Browser]
+Height=1440
+Left=0
+Top=0
+Width=2560
