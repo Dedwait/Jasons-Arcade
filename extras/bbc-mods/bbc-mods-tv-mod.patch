@@ -200,10 +200,10 @@ index d07c4af..a6b88ef 100644
      wheel::install(base);
 diff --git a/mods/custom-radio/src/tv.rs b/mods/custom-radio/src/tv.rs
 new file mode 100644
-index 0000000..975b424
+index 0000000..1cefeeb
 --- /dev/null
 +++ b/mods/custom-radio/src/tv.rs
-@@ -0,0 +1,1410 @@
+@@ -0,0 +1,1473 @@
 +//! Live picture on the TV console screens inside the minigames.
 +//!
 +//! The game asks the UI image loader for a screen's tiled texture picture (`LoadTiledTextureImage`,
@@ -279,6 +279,7 @@ index 0000000..975b424
 +const ARCADE_KEY_COOLDOWN_MS: u64 = 2500;
 +
 +/// One RGBA TV picture. The arcade sends 1080p, 1440p or 4K; the old PS2TV build sends 1920x1080.
++#[derive(Clone)]
 +struct TvFrame {
 +    width: u32,
 +    height: u32,
@@ -538,6 +539,9 @@ index 0000000..975b424
 +// 64 pixels.
 +const SHM_MAGIC: u32 = 0x5456_3250;
 +const SHM_HEADER: usize = 64;
++/// Header word set to 1 while the writer copies a new picture. The reader waits for 0 and
++/// checks that the frame counter did not move during its copy, so torn frames never show.
++const SHM_WRITING: usize = 20;
 +
 +#[link(name = "kernel32")]
 +unsafe extern "system" {
@@ -551,6 +555,9 @@ index 0000000..975b424
 +static SHM_SEQ: AtomicU32 = AtomicU32::new(0);
 +static SHM_LAST_SEQ: AtomicU32 = AtomicU32::new(0);
 +static SHM_LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
++/// The last picture taken from shared memory, so a busy writer never drops the TV back to the
++/// game's own minigame picture.
++static LAST_FRAME: Mutex<Option<TvFrame>> = Mutex::new(None);
 +/// The shared memory picture counts as alive while its counter moved this recently.
 +const SHM_ALIVE_MS: u64 = 1500;
 +
@@ -583,6 +590,9 @@ index 0000000..975b424
 +        }
 +    }
 +    SHM_SEQ.store(0, Ordering::Relaxed);
++    if let Ok(mut last) = LAST_FRAME.try_lock() {
++        *last = None;
++    }
 +}
 +
 +/// Maps the whole shared-memory block once. It is mapped to its full size, so a 1440p or 4K
@@ -612,14 +622,45 @@ index 0000000..975b424
 +    }
 +}
 +
-+/// The newest picture from the arcade's shared memory. `None` when the block is not there, or
-+/// when the counter did not move since the last look.
++/// The last picture taken from shared memory, when there is one.
++fn cached_frame() -> Option<TvFrame> {
++    LAST_FRAME.try_lock().ok().and_then(|g| g.clone())
++}
++
++/// Waits until the writer clears the busy word. The writer holds it only while it copies one
++/// picture (a few milliseconds), so a short wait keeps a frame that is just being written instead
++/// of dropping the TV back to the game's own picture.
++fn wait_writer_idle<F: Fn(usize) -> u32>(read: &F) -> bool {
++    let start = now_ms();
++    let mut spins = 0u32;
++    loop {
++        if read(SHM_WRITING) == 0 {
++            return true;
++        }
++        if spins < 50_000 {
++            std::hint::spin_loop();
++            spins += 1;
++        } else {
++            std::thread::yield_now();
++            if now_ms().saturating_sub(start) > 60 {
++                return read(SHM_WRITING) == 0;
++            }
++        }
++    }
++}
++
++/// The newest picture from the arcade's shared memory. `None` when the block is not there.
++/// When the counter did not move since the last look, the last picture is handed out again so
++/// the TV never falls back to the game's own minigame picture while the arcade is alive.
 +fn shared_frame() -> Option<TvFrame> {
 +    let view = shared_view()?;
 +    let base = view as *const u8;
 +    let read = |offset: usize| -> u32 {
 +        unsafe { core::ptr::read_volatile(base.add(offset) as *const u32) }
 +    };
++    if !wait_writer_idle(&read) {
++        return cached_frame();
++    }
 +    let magic = read(0);
 +    let width = read(4);
 +    let height = read(8);
@@ -633,22 +674,41 @@ index 0000000..975b424
 +            // The arcade or emulator stopped: forget the block so a restarted arcade at another
 +            // resolution can be opened on the next look.
 +            close_shared();
++            return None;
 +        }
-+        return None;
++        return cached_frame();
 +    }
-+    let bytes = (width as usize) * (height as usize) * 4;
-+    let mut pixels = vec![0u8; bytes];
-+    unsafe {
-+        std::ptr::copy_nonoverlapping(base.add(SHM_HEADER), pixels.as_mut_ptr(), bytes);
++    for _ in 0..12 {
++        if !wait_writer_idle(&read) {
++            break;
++        }
++        let width = read(4);
++        let height = read(8);
++        let format = read(16);
++        let seq = read(12);
++        if read(0) != SHM_MAGIC || !valid_frame_size(width, height) || format != 0 || seq == 0 {
++            break;
++        }
++        if seq == SHM_SEQ.load(Ordering::Relaxed) {
++            return cached_frame();
++        }
++        let bytes = (width as usize) * (height as usize) * 4;
++        let mut pixels = vec![0u8; bytes];
++        unsafe {
++            std::ptr::copy_nonoverlapping(base.add(SHM_HEADER), pixels.as_mut_ptr(), bytes);
++        }
++        if read(12) == seq && read(SHM_WRITING) == 0 && read(4) == width && read(8) == height {
++            SHM_SEQ.store(seq, Ordering::Release);
++            SHM_LAST_SEQ.store(seq, Ordering::Relaxed);
++            SHM_LAST_MOVE_MS.store(now_ms(), Ordering::Relaxed);
++            let frame = TvFrame { width, height, pixels };
++            if let Ok(mut last) = LAST_FRAME.try_lock() {
++                *last = Some(frame.clone());
++            }
++            return Some(frame);
++        }
 +    }
-+    SHM_SEQ.store(seq, Ordering::Release);
-+    SHM_LAST_SEQ.store(seq, Ordering::Relaxed);
-+    SHM_LAST_MOVE_MS.store(now_ms(), Ordering::Relaxed);
-+    Some(TvFrame {
-+        width,
-+        height,
-+        pixels,
-+    })
++    cached_frame()
 +}
 +
 +/// Counter and size of the arcade's shared memory picture. It moves with every new picture.
@@ -659,6 +719,9 @@ index 0000000..975b424
 +    let read = |offset: usize| -> u32 {
 +        unsafe { core::ptr::read_volatile(base.add(offset) as *const u32) }
 +    };
++    if !wait_writer_idle(&read) {
++        return None;
++    }
 +    let magic = read(0);
 +    let width = read(4);
 +    let height = read(8);

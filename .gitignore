@@ -7,3 +7,6 @@ runtime/
 PS2TV-*.zip
 arcade.log
 arcade/emulators.json
+arcade/bin/
+arcade/youtube-cache/
+arcade/youtube-preview.png

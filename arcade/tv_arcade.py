@@ -4,8 +4,8 @@ Started from the TV page (X on the first page). Shows the emulators from
 emulators.json, then the games in the chosen emulator's roms folder, on the TV.
 The UI is drawn on a 1920x1080 canvas and scaled to the game's detected
 resolution (1080p, 1440p, or 4K); frames go to the TV mod through shared memory
-Local\\PS2VI-TV and the PS2VI folder's tv-live.rgba. It takes the controller (or
-keyboard in keyboard/mouse mode) and starts the chosen emulator.
+Local\\PS2VI-TV and the PS2VI folder's tv-live.rgba. It takes the controller, the
+keyboard, or the mouse and starts the chosen emulator.
 
 Emulator kinds:
   tv      a custom build (PS2TV, Project64 TV, Dolphin TV or Xemu TV): sends its own pictures
@@ -19,6 +19,14 @@ Pad (Xbox layout):
              X start fresh        B back to the emulators
   In a game: hold LT + Down for 1 s -> back to the arcade (PCSX2 saves state on exit)
              LB + RB + L3 + R3 (held 2 s) -> close the emulator and go back to the game page
+
+Mouse on the Emulators and Games screens (all modes): a drawn white pointer moves
+with the mouse and hides after 4 s without movement. Hold the pointer on a side
+card for a moment: it jumps to the middle with the pink glow. Keep the pointer at
+the side and the cards cycle; move the pointer to the middle over the card you
+want, then left click it to open it (open a game, start ViceTube, or open the game
+list). Left click a side card to choose it. The Back side button (button 4) goes
+back, like B. Speed uses mouse-speed.txt / PS2VI_MOUSE_SPEED, like ViceTube.
 """
 import ctypes
 import glob
@@ -40,6 +48,22 @@ from ctypes import wintypes
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+try:
+    import cv2
+except Exception:
+    cv2 = None
+
+try:
+    from youtube_app import (YoutubeApp, youtube_tools, RealInput as _MouseInput,
+                             mouse_cursor_sprite, blend_cursor as _blend_cursor)
+except Exception as _yt_exc:
+    YoutubeApp = None
+    youtube_tools = None
+    _MouseInput = None
+    mouse_cursor_sprite = None
+    _blend_cursor = None
+    _YT_IMPORT_ERROR = _yt_exc
 
 W, H = 1920, 1080
 # The arcade layout is drawn on a 1920x1080 canvas, then scaled to OUT_W x OUT_H: the game's
@@ -73,6 +97,7 @@ GAME_SHADOW_CONTRAST = 0.35  # emulator games: deepen shadows and midtones, keep
 ARCADE_BRIGHTNESS = 1.6    # arcade pictures: smooth brightness with no highlight clipping
 _x = np.arange(256, dtype=np.float32) / 255.0
 _ARCADE_LUT = np.clip(255.0 * (1.0 - np.power(1.0 - _x, ARCADE_BRIGHTNESS)), 0, 255).astype(np.uint8)
+_ARCADE_LUT4 = np.stack([_ARCADE_LUT, _ARCADE_LUT, _ARCADE_LUT, np.arange(256, dtype=np.uint8)], axis=1).reshape(256, 1, 4)
 _GAME_LUT = np.clip(255.0 * (_x - GAME_SHADOW_CONTRAST * _x * np.power(1.0 - _x, 3.0)), 0, 255).astype(np.uint8)
 _GAME_LUT4 = np.stack([_GAME_LUT, _GAME_LUT, _GAME_LUT, np.arange(256, dtype=np.uint8)], axis=1).reshape(256, 1, 4)
 AUTOSAVE_DIR = os.path.join(HERE, "autosaves")
@@ -81,6 +106,9 @@ SHM_NAME = "Local\\PS2VI-TV"
 SHM_MAGIC = 0x54563250
 SHM_HEADER = 64
 DEFAULT_ARCADE_VK = 0x76  # F7
+NEON_PINK = (255, 45, 170)
+MOUSE_IDLE_SECONDS = 4.0
+HOVER_SELECT_DELAY = 0.35
 
 # Default layout if emulators.json is missing. The installer writes the real paths.
 ARCADE_DIR = os.environ.get(
@@ -199,6 +227,20 @@ def load_emulators(log):
                 for d in emu["sstates"]
             ]
         emus.append(emu)
+    if youtube_tools is not None:
+        try:
+            if youtube_tools(log):
+                emus.append({
+                    "name": "ViceTube",
+                    "exe": "youtube",
+                    "kind": "youtube",
+                    "icon": "youtube-icon.png",
+                    "subtitle": "ViceTube",
+                    "action_hint": "A Opens ViceTube",
+                    "count": 0,
+                })
+        except Exception as exc:
+            log("ViceTube tile disabled: {}".format(exc))
     return emus
 
 
@@ -636,6 +678,8 @@ def dolphin_serial(path, emu=None):
 
 def find_games(emu):
     games = []
+    if emu.get("kind") == "youtube":
+        return games
     roms = emu.get("roms") or ""
     if not os.path.isdir(roms):
         return games
@@ -1300,28 +1344,58 @@ class FrameOut:
             log("shared memory map failed: {}".format(ctypes.get_last_error()))
             return
         ctypes.memmove(self.ptr, struct.pack("<IIII", SHM_MAGIC, self.w, self.h, 0), 16)
+        ctypes.memmove(self.ptr + 20, struct.pack("<I", 0), 4)
         self._view = np.ctypeslib.as_array(
             (ctypes.c_ubyte * self.frame_bytes).from_address(self.ptr + SHM_HEADER)
         ).reshape(self.h, self.w, 4)
         log("shared memory ready: Local\\PS2VI-TV ({}x{})".format(self.w, self.h))
 
-    def send(self, img, write_file=False, game=False):
-        if img.size != (self.w, self.h):
-            img = img.resize((self.w, self.h), Image.LANCZOS)
+    def prepare(self, img, game=False):
+        """A picture at the TV output size as an RGBA array, with the brightness curve applied."""
         if img.mode != "RGBA":
             img = img.convert("RGBA")
-        src = np.asarray(img, np.uint8)
+        src = None
+        if img.size != (self.w, self.h):
+            if cv2 is not None:
+                try:
+                    src = cv2.resize(np.asarray(img), (self.w, self.h),
+                                     interpolation=cv2.INTER_LINEAR)
+                except Exception:
+                    src = None
+            if src is None:
+                img = img.resize((self.w, self.h), Image.LANCZOS)
+                src = np.asarray(img, np.uint8)
+        else:
+            src = np.asarray(img, np.uint8)
+        lut4 = _GAME_LUT4 if game else _ARCADE_LUT4
+        if cv2 is not None:
+            try:
+                return cv2.LUT(np.ascontiguousarray(src), lut4)
+            except Exception:
+                pass
         out_arr = np.empty_like(src)
         lut = _GAME_LUT if game else _ARCADE_LUT
         out_arr[..., :3] = lut[src[..., :3]]
         out_arr[..., 3] = src[..., 3]
-        data = out_arr.tobytes()
+        return out_arr
+
+    def send_array(self, arr, write_file=False):
+        """Send an RGBA array already at the TV output size (no resize or brightness pass)."""
+        if arr.nbytes != self.frame_bytes or not arr.flags["C_CONTIGUOUS"]:
+            return
         if self._view is not None:
-            self._view[:, :, :] = np.frombuffer(data, np.uint8).reshape(self.h, self.w, 4)
-            self.seq = (self.seq + 1) & 0xFFFFFFFF or 1
-            ctypes.memmove(self.ptr + 12, struct.pack("<I", self.seq), 4)
+            ctypes.memmove(self.ptr + 20, struct.pack("<I", 1), 4)
+            try:
+                ctypes.memmove(self.ptr + SHM_HEADER, arr.ctypes.data, self.frame_bytes)
+                self.seq = (self.seq + 1) & 0xFFFFFFFF or 1
+                ctypes.memmove(self.ptr + 12, struct.pack("<I", self.seq), 4)
+            finally:
+                ctypes.memmove(self.ptr + 20, struct.pack("<I", 0), 4)
         if write_file:
-            write_live_data(data, self.w, self.h)
+            write_live_data(arr.tobytes(), self.w, self.h)
+
+    def send(self, img, write_file=False, game=False):
+        self.send_array(self.prepare(img, game=game), write_file=write_file)
 
     def current_seq(self):
         if self.ptr is None:
@@ -1350,9 +1424,13 @@ class FrameOut:
         bgra = cv2.LUT(bgra, _GAME_LUT4)
         view = self._view
         if view is not None:
-            cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGBA, dst=view)
-            self.seq = (self.seq + 1) & 0xFFFFFFFF or 1
-            ctypes.memmove(self.ptr + 12, struct.pack("<I", self.seq), 4)
+            ctypes.memmove(self.ptr + 20, struct.pack("<I", 1), 4)
+            try:
+                cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGBA, dst=view)
+                self.seq = (self.seq + 1) & 0xFFFFFFFF or 1
+                ctypes.memmove(self.ptr + 12, struct.pack("<I", self.seq), 4)
+            finally:
+                ctypes.memmove(self.ptr + 20, struct.pack("<I", 0), 4)
         if write_file:
             rgba = view if view is not None else cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGBA)
             write_live_data(np.ascontiguousarray(rgba).tobytes(), self.w, self.h)
@@ -1562,10 +1640,10 @@ def build_background():
     layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     ld = ImageDraw.Draw(layer)
     ribbons = [
-        (700, 150, 0.0042, 1.1, (120, 90, 230, 70), 90),
-        (560, 110, 0.0030, 2.4, (60, 90, 200, 60), 60),
-        (860, 130, 0.0050, 4.0, (150, 80, 220, 55), 50),
-        (420, 80, 0.0026, 0.3, (80, 60, 180, 50), 40),
+        (700, 150, 0.0042, 1.1, NEON_PINK + (70,), 90),
+        (560, 110, 0.0030, 2.4, (255, 90, 190, 60), 60),
+        (860, 130, 0.0050, 4.0, (235, 30, 150, 55), 50),
+        (420, 80, 0.0026, 0.3, (190, 25, 120, 50), 40),
     ]
     for base_y, amp, freq, phase, color, width in ribbons:
         pts = [(x, base_y + amp * math.sin(x * freq + phase) + 0.02 * x) for x in range(-10, W + 20, 12)]
@@ -1580,7 +1658,7 @@ def build_background():
         y = rnd.randint(0, int(H * 0.75))
         r = rnd.choice([1, 1, 1, 2])
         a = rnd.randint(30, 120)
-        sd.ellipse([x, y, x + r, y + r], fill=(230, 225, 255, a))
+        sd.ellipse([x, y, x + r, y + r], fill=(255, 225, 240, a))
     bg = Image.alpha_composite(bg, stars)
 
     floor = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -1922,14 +2000,17 @@ def icon_file(emu):
 
 
 def emulator_card(emu, height):
-    key = (emu["name"], height, emu.get("icon") or "", emu.get("count", 0))
+    key = (emu["name"], height, emu.get("icon") or "", emu.get("count", 0), emu.get("subtitle") or "")
     if key in _CARDS:
         return _CARDS[key]
     w = int(height * 1.5)
     img = Image.new("RGBA", (w, height), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     count = emu.get("count", 0)
-    count_text = "{} game{}".format(count, "" if count == 1 else "s")
+    if emu.get("subtitle"):
+        count_text = emu["subtitle"]
+    else:
+        count_text = "{} game{}".format(count, "" if count == 1 else "s")
     icon = icon_file(emu)
     art = None
     if icon:
@@ -1972,7 +2053,9 @@ def reflection_of(cover, height=104):
     for y in range(refl.height):
         ramp.putpixel((0, y), int(120 * (1 - y / max(1, refl.height - 1)) ** 1.7))
     ramp = ramp.resize((refl.width, refl.height))
-    refl.putalpha(ImageChops.multiply(refl.split()[3], ramp))
+    refl = Image.new("RGBA", refl.size, NEON_PINK + (0,))
+    refl.putalpha(ImageChops.multiply(cover.crop((0, cover.height - min(height, cover.height),
+                                                  cover.width, cover.height)).getchannel("A"), ramp))
     refl = refl.filter(ImageFilter.GaussianBlur(1.4))
     _REFLECTIONS[key] = refl
     return refl
@@ -2027,7 +2110,7 @@ def hint_bar(draw, y, segments):
 
 
 def selected_glow(img, item, x, y, bottom_cut=0.0):
-    """Add a soft purple glow behind one selected item using its own outline."""
+    """Add a soft neon pink glow behind one selected item using its own outline."""
     pad = 64
     size = (item.width + pad * 2, item.height + pad * 2)
     mask = Image.new("L", size, 0)
@@ -2040,7 +2123,7 @@ def selected_glow(img, item, x, y, bottom_cut=0.0):
             mask = cut_mask
     mask = mask.filter(ImageFilter.GaussianBlur(32))
     glow_alpha = mask.point(lambda v: min(220, int(v * 1.25)))
-    glow = Image.new("RGBA", size, (150, 110, 255, 0))
+    glow = Image.new("RGBA", size, NEON_PINK + (0,))
     glow.putalpha(glow_alpha)
     img.alpha_composite(glow, (x - pad, y - pad))
 
@@ -2071,7 +2154,7 @@ def draw_stage(img, sel_img, others, glow_bottom_cut=0.0):
 
 def arcade_line(img):
     line = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    ImageDraw.Draw(line).rectangle([70, ARCADE_Y, W - 70, ARCADE_Y + 2], fill=(205, 195, 255, 105))
+    ImageDraw.Draw(line).rectangle([70, ARCADE_Y, W - 70, ARCADE_Y + 2], fill=NEON_PINK + (105,))
     return Image.alpha_composite(img, line.filter(ImageFilter.GaussianBlur(0.8)))
 
 
@@ -2118,10 +2201,14 @@ def draw_emulators(img, emus, sel):
         d = ImageDraw.Draw(img)
         d.text((CENTER_X, 884), emu["name"], font=F("bold", 52), fill=(246, 244, 255, 255), anchor="mm")
         count = emu.get("count", 0)
-        d.text((CENTER_X, 938), "{} game{} in {}".format(count, "" if count == 1 else "s", emu.get("roms", "")),
-               font=F("regular", 28), fill=(168, 168, 192, 255), anchor="mm")
-        d.text((CENTER_X, 986), "A opens the game list", font=F("regular", 28),
-               fill=(188, 162, 255, 255), anchor="mm")
+        if emu.get("subtitle"):
+            d.text((CENTER_X, 938), emu["subtitle"], font=F("regular", 28),
+                   fill=(168, 168, 192, 255), anchor="mm")
+        else:
+            d.text((CENTER_X, 938), "{} game{} in {}".format(count, "" if count == 1 else "s", emu.get("roms", "")),
+                   font=F("regular", 28), fill=(168, 168, 192, 255), anchor="mm")
+        d.text((CENTER_X, 986), emu.get("action_hint") or "A Opens The Game List", font=F("regular", 28),
+               fill=NEON_PINK + (255,), anchor="mm")
 
     d = ImageDraw.Draw(img)
     header(d, "Arcade", "Choose an emulator", "{} / {}".format(sel + 1, max(1, n)))
@@ -2166,10 +2253,10 @@ def draw_arcade(img, emu, games, sel, resume_available):
         if sub:
             d.text((CENTER_X, 938), sub, font=F("regular", 30), fill=(168, 168, 192, 255), anchor="mm")
         if resume_available:
-            d.text((CENTER_X, 986), "Saved point found \u00b7 A loads last autosave \u00b7 X starts fresh",
-                   font=F("regular", 28), fill=(188, 162, 255, 255), anchor="mm")
+            d.text((CENTER_X, 986), "Saved Point Found \u00b7 A Loads Last Autosave \u00b7 X Starts Fresh",
+                   font=F("regular", 28), fill=NEON_PINK + (255,), anchor="mm")
         else:
-            d.text((CENTER_X, 986), "A plays from the start \u00b7 no autosave yet", font=F("regular", 28),
+            d.text((CENTER_X, 986), "A Plays From The Start \u00b7 No Autosave Yet", font=F("regular", 28),
                    fill=(168, 168, 192, 255), anchor="mm")
 
     d = ImageDraw.Draw(img)
@@ -2177,7 +2264,7 @@ def draw_arcade(img, emu, games, sel, resume_available):
     hint_bar(d, 1042, [
         ("pill", "A", None), ("text", "Load / Play", None),
         ("gap", None, None),
-        ("pill", "X", None), ("text", "Start fresh", None),
+        ("pill", "X", None), ("text", "Start Fresh", None),
         ("gap", None, None),
         ("pill", "", "left"), ("pill", "", "right"), ("text", "Choose", None),
         ("gap", None, None),
@@ -2185,7 +2272,7 @@ def draw_arcade(img, emu, games, sel, resume_available):
         ("gap", None, None),
         ("pill", "B", None), ("text", "Emulators", None),
         ("gap2", None, None),
-        ("text", "In a game: hold", None), ("pill", "LT", None), ("pill", "", "down"), ("text", "Back to the Arcade", None),
+        ("text", "In A Game: Hold", None), ("pill", "LT", None), ("pill", "", "down"), ("text", "Back To The Arcade", None),
     ])
     return img
 
@@ -2199,6 +2286,89 @@ def render_arcade(emu, games, sel, resume_available, bg=None):
 
 def game_sel_key(games):
     return tuple(g["path"] for g in games)
+
+
+# ---------------------------------------------------------------- mouse on the arcade menu
+
+_ARCADE_CURSOR = None
+
+
+def arcade_cursor_sprite():
+    """The mouse pointer arrow for the arcade menu (1920x1080 UI pixels)."""
+    global _ARCADE_CURSOR
+    if _ARCADE_CURSOR is None:
+        if mouse_cursor_sprite is not None:
+            _ARCADE_CURSOR = mouse_cursor_sprite()
+        else:
+            img = Image.new("RGBA", (32, 44), (0, 0, 0, 0))
+            d = ImageDraw.Draw(img)
+            pts = [(2, 2), (2, 35), (11, 27), (17, 41), (23, 38), (17, 25), (28, 24)]
+            d.polygon(pts, fill=(255, 255, 255, 255))
+            d.line(pts + [pts[0]], fill=(20, 16, 40, 255), width=3)
+            _ARCADE_CURSOR = img
+    return _ARCADE_CURSOR
+
+
+def stage_hit_boxes(sel_img, others):
+    """(delta, box) for the centre card and side cards, matching draw_stage."""
+    other_w = others[0][1].width if others else int(OTHER_H * 0.64)
+    offset = sel_img.width // 2 + GAP + other_w // 2
+    boxes = []
+    for delta, cov in others:
+        x = CENTER_X + delta * offset - cov.width // 2
+        y = ARCADE_Y - cov.height
+        boxes.append((delta, (x, y, x + cov.width, y + cov.height)))
+    gx = CENTER_X - sel_img.width // 2
+    gy = ARCADE_Y - sel_img.height
+    boxes.append((0, (gx, gy, gx + sel_img.width, gy + sel_img.height)))
+    return boxes
+
+
+def arcade_item_boxes(mode, emulators, emu_sel, game_sel):
+    """Visible item boxes: [(item index, (x0, y0, x1, y1)), ...]."""
+    if mode == "emulators":
+        items = emulators
+        sel = emu_sel
+        if not items:
+            return []
+        sel_img = emulator_card(items[sel], 520)
+        others = [(delta, emulator_card(items[sel + delta], 380))
+                  for delta in (-1, 1) if 0 <= sel + delta < len(items)]
+    elif mode == "games":
+        if not emulators or not emulators[emu_sel].get("games"):
+            return []
+        items = emulators[emu_sel]["games"]
+        sel = game_sel
+        name = emulators[emu_sel].get("name") or "PS2"
+        sel_img = cover_for(items[sel], SEL_H, name)
+        others = []
+        for delta in (-1, 1):
+            idx = sel + delta
+            if 0 <= idx < len(items):
+                others.append((delta, cover_for(items[idx], OTHER_H, name)))
+    else:
+        return []
+    result = []
+    for delta, box in stage_hit_boxes(sel_img, others):
+        x0, y0, x1, y1 = box
+        x0, y0 = max(0, int(x0)), max(0, int(y0))
+        x1, y1 = min(W, int(x1)), min(H, int(y1))
+        if x1 > x0 and y1 > y0:
+            result.append((sel + delta, (x0, y0, x1, y1)))
+    return result
+
+
+def arcade_hit(mx, my, mode, emulators, emu_sel, game_sel):
+    """The item under the pointer: (index, box) or None. The centre card is checked first."""
+    boxes = arcade_item_boxes(mode, emulators, emu_sel, game_sel)
+    if not boxes:
+        return None
+    sel = emu_sel if mode == "emulators" else game_sel
+    boxes.sort(key=lambda b: 0 if b[0] == sel else 1)
+    for idx, (x0, y0, x1, y1) in boxes:
+        if x0 <= mx <= x1 and y0 <= my <= y1:
+            return idx, (x0, y0, x1, y1)
+    return None
 
 
 # ---------------------------------------------------------------- window capture
@@ -2745,6 +2915,26 @@ def main():
     active_game = None
     capture = None
 
+    mouse = None
+    if _MouseInput is not None:
+        try:
+            mouse = _MouseInput(log)
+        except Exception as exc:
+            log("arcade mouse unavailable: {}".format(exc))
+            mouse = None
+    mouse_x = W / 2.0
+    mouse_y = H / 2.0
+    mouse_seen_at = 0.0
+    mouse_in_menu = False
+    mouse_cursor_visible = False
+    last_cursor_send = 0.0
+    arcade_base = None
+    arcade_frame = None
+    arcade_cursor_box = None
+    hover_candidate = None
+    hover_since = 0.0
+    hover_allowed = False
+
     send_gap = 1.0 / video.rate if (video.ok and video.rate) else REFRESH_MS / 1000.0
     last_send = 0.0
     last_file = 0.0
@@ -2761,6 +2951,36 @@ def main():
         tv_log = None
         tv_log_pos = None
     last_tv_log_check = 0.0
+    youtube_tv_closed = False
+    last_youtube_alive_check = 0.0
+
+    def youtube_should_exit():
+        """Called from the ViceTube app: true when the TV page or the game closed."""
+        nonlocal tv_log_pos, last_tv_log_check, youtube_tv_closed, last_youtube_alive_check
+        now = time.monotonic()
+        if now - last_youtube_alive_check >= 1.0:
+            last_youtube_alive_check = now
+            if not game_alive():
+                log("game process is gone")
+                return True
+        if tv_log is not None and now - last_tv_log_check >= 0.25:
+            last_tv_log_check = now
+            try:
+                size = os.path.getsize(tv_log)
+                if tv_log_pos is None or size < tv_log_pos:
+                    tv_log_pos = size
+                elif size > tv_log_pos:
+                    with open(tv_log, "rb") as f:
+                        f.seek(tv_log_pos)
+                        data = f.read(min(size - tv_log_pos, 1048576))
+                    tv_log_pos += len(data)
+                    if b"picture refresh stopped" in data:
+                        log("TV page closed; stopping ViceTube")
+                        youtube_tv_closed = True
+                        return True
+            except Exception:
+                pass
+        return False
 
     def compose_arcade():
         """Current arcade screen over the next video frame (static background if no video)."""
@@ -2780,15 +3000,56 @@ def main():
         bg = video.frame() if video.ok else None
         return Image.alpha_composite(bg if bg is not None else background(), ov)
 
+    def cursor_visible_now(now):
+        return (mouse is not None and mode in ("emulators", "games")
+                and mouse_seen_at > 0.0 and now - mouse_seen_at <= MOUSE_IDLE_SECONDS)
+
     def send_arcade(now):
         nonlocal last_send, last_file, last_arcade_img
+        nonlocal arcade_base, arcade_frame, arcade_cursor_box
         last_send = now
         img = compose_arcade()
         last_arcade_img = img
+        base = out.prepare(img)
+        arcade_base = base
+        frame = base.copy()
+        arcade_frame = frame
+        arcade_cursor_box = None
+        if cursor_visible_now(now) and _blend_cursor is not None:
+            arcade_cursor_box = _blend_cursor(frame, (mouse_x, mouse_y))
         write_file = (not video.ok) or (now - last_file >= 0.9)
         if write_file:
             last_file = now
-        out.send(img, write_file=write_file)
+        out.send_array(frame, write_file=write_file)
+
+    def send_cursor_frame(now):
+        """Redraw only the pointer over the last arcade picture (fast, same as ViceTube)."""
+        nonlocal arcade_cursor_box
+        if arcade_base is None or arcade_frame is None:
+            send_arcade(now)
+            return
+        frame = arcade_frame
+        base = arcade_base
+        if arcade_cursor_box is not None:
+            x0, y0, x1, y1 = arcade_cursor_box
+            frame[y0:y1, x0:x1] = base[y0:y1, x0:x1]
+            arcade_cursor_box = None
+        if cursor_visible_now(now) and _blend_cursor is not None:
+            arcade_cursor_box = _blend_cursor(frame, (mouse_x, mouse_y))
+        out.send_array(frame, write_file=False)
+
+    def select_arcade(idx, source, now):
+        """Choose one emulator or game card and redraw the arcade picture."""
+        nonlocal emu_sel, game_sel, last_sel_change
+        if mode == "emulators":
+            emu_sel = idx
+            log("selected emulator {} {} ({})".format(emu_sel, emulators[emu_sel]["name"], source))
+        else:
+            game_sel = idx
+            log("selected {} {} ({})".format(
+                game_sel, emulators[emu_sel]["games"][game_sel]["title"], source))
+        last_sel_change = now
+        send_arcade(now)
 
     def send_keepalive(now=None):
         """Keep the TV picture and pad hold alive while an emulator starts."""
@@ -2906,11 +3167,54 @@ def main():
             prev_hotkey = hotkey_now
             prev_keys = cur_keys
 
+            # Mouse on the menu pages: move a drawn pointer, click cards, Back side button.
+            in_menu = mode in ("emulators", "games")
+            if in_menu and not mouse_in_menu:
+                if mouse is not None:
+                    mouse.drain()
+                mouse_in_menu = True
+                hover_candidate = None
+                hover_allowed = False
+            elif not in_menu and mouse_in_menu:
+                mouse_in_menu = False
+                hover_candidate = None
+                hover_allowed = False
+            mclick = False
+            mmoved = False
+            mback_now = False
+            if mouse is not None and in_menu:
+                mouse_x, mouse_y, mclick, mmoved = mouse.mouse()
+                mback_now = bool(getattr(mouse, "back_pressed", False))
+                if mmoved:
+                    hover_allowed = True
+                if mmoved or mclick or mback_now:
+                    mouse_seen_at = now
+            cursor_wanted = (mouse is not None and in_menu and mouse_seen_at > 0.0
+                             and now - mouse_seen_at <= MOUSE_IDLE_SECONDS)
+            if cursor_wanted != mouse_cursor_visible:
+                mouse_cursor_visible = cursor_wanted
+                if in_menu:
+                    send_cursor_frame(now)
+            if (in_menu and mouse is not None and mmoved and cursor_wanted
+                    and now - last_cursor_send >= 0.008):
+                last_cursor_send = now
+                send_cursor_frame(now)
+
             if mode in ("emulators", "games"):
                 # keep the TV mod serving the picture (it holds the game's pad while it serves);
                 # with a video background this sends a new picture on every video frame
                 if now - last_send >= send_gap:
-                    send_arcade(now)
+                    if video.ok and video.rate:
+                        send_arcade(now)
+                    elif arcade_frame is not None:
+                        # Still background: resend the last picture without rebuilding it.
+                        last_send = now
+                        write_file = (not video.ok) or (now - last_file >= 0.9)
+                        if write_file:
+                            last_file = now
+                        out.send_array(arcade_frame, write_file=write_file)
+                    else:
+                        send_arcade(now)
                 if now - last_music_tick >= 0.5:
                     last_music_tick = now
                     if music.tick():
@@ -2918,6 +3222,13 @@ def main():
 
                 items = emulators if mode == "emulators" else emulators[emu_sel]["games"]
                 sel = emu_sel if mode == "emulators" else game_sel
+
+                # Any controller or keyboard input stops pointer-hover cycling until the mouse moves again.
+                if (pressed & (LEFT | RIGHT | LB | RB | A | B | X_BTN)
+                        or kb_enter or kb_fresh or kb_back or kb_left or kb_right
+                        or abs(lx) > 22000):
+                    hover_allowed = False
+                    hover_candidate = None
 
                 # thumbstick: one step per push; it must come back near the centre before the next step
                 if abs(lx) < 9000:
@@ -2958,18 +3269,85 @@ def main():
                                     game_sel, items[game_sel]["title"], source, buttons))
                             send_arcade(now)
 
-                if items and (pressed & A or pressed & X_BTN or kb_enter or kb_fresh):
+                # Hover a side card: after a short moment it jumps to the middle with the pink glow.
+                # Keeping the pointer at the side cycles through the cards; moving to the middle
+                # stops the cycle so a click opens the centre card.
+                if hover_allowed and items and cursor_wanted:
+                    hit = arcade_hit(mouse_x, mouse_y, mode, emulators, emu_sel, game_sel)
+                    hover_idx = hit[0] if hit is not None else None
+                    if hover_idx is not None and hover_idx != sel:
+                        if hover_candidate != hover_idx:
+                            hover_candidate = hover_idx
+                            hover_since = now
+                        elif now - hover_since >= HOVER_SELECT_DELAY:
+                            select_arcade(hover_idx, "mouse hover", now)
+                            sel = hover_idx
+                            hover_candidate = None
+                            hover_since = now
+                    else:
+                        hover_candidate = None
+                else:
+                    hover_candidate = None
+
+                mouse_open = False
+                if items and mclick:
+                    hover_candidate = None
+                    hit = arcade_hit(mouse_x, mouse_y, mode, emulators, emu_sel, game_sel)
+                    if hit is not None:
+                        hit_idx = hit[0]
+                        if hit_idx != sel:
+                            sel = hit_idx
+                            hover_allowed = False
+                            select_arcade(hit_idx, "mouse", now)
+                        else:
+                            mouse_open = True
+
+                if items and (pressed & A or pressed & X_BTN or kb_enter or kb_fresh or mouse_open):
                     if mode == "emulators":
-                        mode = "games"
-                        game_sel = 0
-                        send_arcade(now)
-                        log("emulator {} {}: {} games".format(emu_sel, emulators[emu_sel]["name"],
-                                                              emulators[emu_sel]["count"]))
+                        if emulators[emu_sel].get("kind") == "youtube":
+                            if YoutubeApp is None:
+                                log("ViceTube module is missing")
+                            else:
+                                log("opening ViceTube")
+                                music.stop()
+                                youtube_tv_closed = False
+                                exit_to_game = False
+                                try:
+                                    app = YoutubeApp(out, log, keyboard_mouse, arcade_vk,
+                                                     key_down, touch_marker, youtube_should_exit)
+                                    exit_to_game = bool(app.run())
+                                except Exception as exc:
+                                    log("ViceTube failed: {}".format(exc))
+                                if exit_to_game or youtube_tv_closed or not game_alive():
+                                    log("ViceTube closed: back to the game page")
+                                    strip_live(log)
+                                    return
+                                music.play()
+                                video.restart()
+                                mode = "emulators"
+                                prev = buttons
+                                prev_keys = read_keyboard()
+                                prev_hotkey = key_down(arcade_vk)
+                                combo_since = None
+                                back_since = None
+                                last_sel_change = time.monotonic()
+                                send_arcade(time.monotonic())
+                                if mouse is not None:
+                                    mouse.drain()
+                                mouse_seen_at = 0.0
+                                hover_candidate = None
+                                hover_allowed = False
+                        else:
+                            mode = "games"
+                            game_sel = 0
+                            send_arcade(now)
+                            log("emulator {} {}: {} games".format(emu_sel, emulators[emu_sel]["name"],
+                                                                  emulators[emu_sel]["count"]))
                     else:
                         emu = emulators[emu_sel]
                         game = emu["games"][game_sel]
                         music.stop()
-                        use_resume = bool(pressed & A) or kb_enter
+                        use_resume = bool(pressed & A) or kb_enter or mouse_open
                         play_emu = emu
                         if emu.get("kind") == "tv" and not emu.get("args") and keyboard_mouse:
                             official = find_official_pcsx2(emu, emulators)
@@ -3022,7 +3400,7 @@ def main():
                         log("play (resume={}, controls={})".format(
                             bool(use_resume and resume_state(game, play_emu)),
                             "keyboard/mouse" if keyboard_mouse else "controller"))
-                elif pressed & B or kb_back:
+                elif pressed & B or kb_back or mback_now:
                     if mode == "games":
                         mode = "emulators"
                         send_arcade(now)

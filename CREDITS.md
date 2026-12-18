@@ -18,7 +18,7 @@ SHA-256 of the included mod files:
 
 - `xinput1_4.dll`: `d04c3cff298fedc6443cb8486bfea9fc3b29e34f5562196eb3334f10360263d6`
 - `bbc_mods.dll`: `4b326cb8d7d2e894f6126b8e2a67e0f8e94a252dacba2b4ad6e0b8d87a316c02`
-- `custom_radio.dll`: `2ae3155151c0948a8db95d15b60e594615cf2493eb36876b4dac35b358408625`
+- `custom_radio.dll`: `683131725bd80bc22ec5b93e88c8efb96ce2fb29434cc6d687ce445fb933199a`
 
 The TV changes are in `extras\bbc-mods\bbc-mods-tv-mod.patch`. It applies to bbc-mods commit `772501c` in `mods/custom-radio/src` and adds `pad.rs` and `tv.rs` plus small changes in `icons.rs`, `lib.rs`, and `radio.rs`. To build the same DLL:
 
@@ -39,7 +39,7 @@ The arcade and TV frame protocol are designed for the TV mod interface described
   - URL: `https://github.com/PCSX2/pcsx2/releases/download/v2.8.2/pcsx2-v2.8.2-windows-x64-Qt.7z`
   - SHA-256: `7dfc829ca1994cc1045ac49f05e39b6cf968b72e6a374c40e05c2a2b4ac200b4`
 
-The optional PS2TV patch is included in `extras\ps2tv\pcsx2-tv-picture.patch`. It adds the shared-memory/file TV picture output and hides the emulator windows in `-nogui` mode. It applies on top of PCSX2 tag `v2.8.2`. This patch is distributed under GPL-3.0-or-later, matching PCSX2. The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched PS2TV build and its source patch; Setup downloads the official PCSX2 archive and applies the fix automatically. If a PS2TV release asset is configured in `sources.json`, Setup can also download that standalone build.
+The optional PS2TV patch is included in `extras\ps2tv\pcsx2-tv-picture.patch`. It adds the shared-memory/file TV picture output and hides the emulator windows in `-nogui` mode. It applies on top of PCSX2 tag `v2.8.2`. This patch is distributed under GPL-3.0-or-later, matching PCSX2. The release includes `Jasons-Arcade-Patch-PS2TV.zip` beside the main release ZIP, which contains the patched PS2TV build and its source patch; Setup downloads the official PCSX2 archive and applies the patch when PS2 is selected. Setup downloads the patch ZIP from the `emulatorpatches.ps2` entry in `sources.json` when `url` and `sha256` are set, or uses a copy beside `Install.ps1`.
 
 ## Project64
 
@@ -56,7 +56,7 @@ The portable settings templates in `config\` are based on the working Project64 
 - Licence: GNU General Public License version 2 (see `LICENSE` in the GLideN64 source).
 - Base commit: `c36ffa97f7f6780de395cdfe1ce6735cf590b204` (`c36ffa9`), the revision bundled with Project64 3.0.1.5664-2df3434.
 
-The optional patch `extras\project64-tv\gliden64-tv.patch` adds the shared-memory/file TV picture output to GLideN64's Windows OpenGL display window. It is distributed under GPL-2.0, matching GLideN64. The patch applies to the GLideN64 source at that commit and builds the 32-bit Zilmar plugin (`GLideN64.dll`). See `extras\project64-tv\README.md` for build steps. The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched `GLideN64.dll` and its source patch.
+The optional patch `extras\project64-tv\gliden64-tv.patch` adds the shared-memory/file TV picture output to GLideN64's Windows OpenGL display window. It is distributed under GPL-2.0, matching GLideN64. The patch applies to the GLideN64 source at that commit and builds the 32-bit Zilmar plugin (`GLideN64.dll`). See `extras\project64-tv\README.md` for build steps. The release includes `Jasons-Arcade-Patch-Project64.zip` beside the main release ZIP, which contains the patched `GLideN64.dll` and its source patch. Setup applies it when Nintendo 64 is selected.
 
 ## Xemu
 
@@ -66,7 +66,7 @@ The optional patch `extras\project64-tv\gliden64-tv.patch` adds the shared-memor
   - URL: `https://github.com/xemu-project/xemu/releases/download/v0.8.141/xemu-0.8.141-windows-x86_64.zip`
   - SHA-256: `41e17e305b5b3e80d3a6d4336000077b362a2e38689684fd682a87090682a1c5`
 
-The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched `xemu.exe`, its runtime DLLs, and its source patch; Setup downloads the official Xemu release and applies the fix automatically.
+The release includes `Jasons-Arcade-Patch-Xemu.zip` beside the main release ZIP, which contains the patched `xemu.exe`, its runtime DLLs, and its source patch; Setup downloads the official Xemu release and applies the patch when Xbox is selected.
 
 ## Dolphin
 
@@ -76,7 +76,19 @@ The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains th
   - URL: `https://dl.dolphin-emu.org/releases/2609b/dolphin-2609b-x64.7z`
   - SHA-256: `926eb7594d885b4fba8fd9807058d90618efab4b3d75d1ef297022ba14925133`
 
-The optional Dolphin TV patch is included in `extras\dolphin-tv\dolphin-tv-picture.patch`. It renders the finished post-processed picture into 2560x1440 shared-memory frames with the same shadow-only contrast curve as the other TV builds. The setup package includes `Jasons-Arcade-Emulator-Fixes.zip`, which contains the patched `Dolphin.exe` and its source patch; Setup downloads the official Dolphin release and applies the fix automatically.
+The optional Dolphin TV patch is included in `extras\dolphin-tv\dolphin-tv-picture.patch`. It renders the finished post-processed picture into 2560x1440 shared-memory frames with the same shadow-only contrast curve as the other TV builds. The release includes `Jasons-Arcade-Patch-Dolphin.zip` beside the main release ZIP, which contains the patched `Dolphin.exe` and its source patch; Setup downloads the official Dolphin release and applies the patch when GameCube / Wii is selected.
+
+## ViceTube (yt-dlp and FFmpeg)
+
+- **yt-dlp** — <https://github.com/yt-dlp/yt-dlp> — licence: Unlicense (public domain). Setup downloads `yt-dlp.exe` release 2026.12.12 into `PS2VI\Arcade\bin\`.
+  - URL: `https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe`
+  - SHA-256: `4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6`
+- **FFmpeg** — <https://ffmpeg.org/> — version 9.0.2 essentials build by Gyan (<https://www.gyan.dev/ffmpeg/builds/>), obtained from the `imageio-ffmpeg` 0.8.2 wheel (<https://github.com/imageio/imageio-ffmpeg>, BSD-2-Clause wrapper; FFmpeg build keeps its own licence). Setup downloads it into `PS2VI\Arcade\bin\ffmpeg.exe`.
+  - Wheel URL: `https://files.pythonhosted.org/packages/d9/07/73b19acba7237928a8199c5526d9370b842bf51db457c4cbe835d7d2b9cd/imageio_ffmpeg-0.8.2-py3-none-win_amd64.whl`
+  - Wheel SHA-256: `c5d528e1daa9c17c71d7a600c31e1a0983ca739a20dd014159b2b7431b0b1ea7`
+  - `ffmpeg.exe` SHA-256: `3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec`
+
+The ViceTube player (`arcade\youtube_app.py`) uses these tools to search, resolve streams, and decode them directly into the TV shared memory `Local\PS2VI-TV`; sound goes through Windows waveOut. No account is needed. The project ships no video content.
 
 ## Python
 

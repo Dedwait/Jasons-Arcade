@@ -384,7 +384,46 @@ function Install-EmulatorPackage([string]$Key, [string]$DestDir) {
     Write-Host ('  Installed {0} {1}.' -f $info.name, $info.version)
 }
 
-function Install-EmulatorFixes {
+function Get-EmulatorPatchInfo([string]$Key) {
+    if ($script:Sources -and ($script:Sources.PSObject.Properties.Name -contains 'emulatorpatches')) {
+        $patches = $script:Sources.emulatorpatches
+        if ($patches -and ($patches.PSObject.Properties.Name -contains $Key)) { return $patches.$Key }
+    }
+    return $null
+}
+
+function Get-EmulatorPatchFileName([string]$Key) {
+    $info = Get-EmulatorPatchInfo $Key
+    if ($info -and -not [string]::IsNullOrWhiteSpace([string]$info.file)) { return [string]$info.file }
+    switch ($Key) {
+        'ps2' { return 'Jasons-Arcade-Patch-PS2TV.zip' }
+        'gc' { return 'Jasons-Arcade-Patch-Dolphin.zip' }
+        'xbox' { return 'Jasons-Arcade-Patch-Xemu.zip' }
+        'n64' { return 'Jasons-Arcade-Patch-Project64.zip' }
+    }
+    return ('Jasons-Arcade-Patch-' + $Key + '.zip')
+}
+
+function Find-EmulatorPatchArchive([string]$Key) {
+    $fileName = Get-EmulatorPatchFileName $Key
+    $candidates = @(
+        (Join-Path $script:Here $fileName),
+        (Join-Path (Split-Path -Parent $script:Here) $fileName),
+        (Join-Path (Get-Location).Path $fileName)
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+    }
+    return $null
+}
+
+function Test-EmulatorPatchAvailable([string]$Key) {
+    if (Find-EmulatorPatchArchive $Key) { return $true }
+    $info = Get-EmulatorPatchInfo $Key
+    return [bool]($info -and -not [string]::IsNullOrWhiteSpace([string]$info.url) -and -not [string]::IsNullOrWhiteSpace([string]$info.sha256))
+}
+
+function Install-EmulatorPatches {
     param(
         [hashtable]$Installed,
         [string]$Ps2TvDir,
@@ -393,78 +432,128 @@ function Install-EmulatorFixes {
         [string]$Project64Dir,
         [string]$ArcadeRoot
     )
-    $info = $null
-    if ($script:Sources -and ($script:Sources.PSObject.Properties.Name -contains 'emulatorfixes')) { $info = $script:Sources.emulatorfixes }
-    $fileName = 'Jasons-Arcade-Emulator-Fixes.zip'
-    if ($info -and -not [string]::IsNullOrWhiteSpace([string]$info.file)) { $fileName = [string]$info.file }
-    $candidates = @(
-        (Join-Path $script:Here $fileName),
-        (Join-Path (Split-Path -Parent $script:Here) $fileName),
-        (Join-Path (Get-Location).Path $fileName)
+    $patches = @(
+        @{ Key = 'ps2'; InstalledKey = 'PS2'; Label = 'PS2TV'; DestDir = $Ps2TvDir; Check = 'pcsx2-qt.exe'; Message = 'PS2TV build applied (in-TV shared-memory output).' },
+        @{ Key = 'gc'; InstalledKey = 'GC'; Label = 'Dolphin'; DestDir = $DolphinDir; Check = 'Dolphin.exe'; Message = 'Dolphin TV build applied (in-TV shared-memory output).' },
+        @{ Key = 'xbox'; InstalledKey = 'Xbox'; Label = 'Xemu'; DestDir = $XemuDir; Check = 'xemu.exe'; Message = 'Xemu TV build applied (in-TV shared-memory output and snapshot fixes).' },
+        @{ Key = 'n64'; InstalledKey = 'N64'; Label = 'Project64'; DestDir = $Project64Dir; Check = 'Plugin\GFX\GLideN64\GLideN64.dll'; Message = 'Project64 GLideN64 TV plugin applied (in-TV shared-memory output).' }
     )
-    $archive = $null
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { $archive = $candidate; break }
+    $fixesDir = Join-Path $ArcadeRoot 'Emulator Fixes'
+    $patchDstDir = Join-Path $fixesDir 'Patches'
+    $applied = 0
+    $copiedPatches = 0
+    foreach ($patch in $patches) {
+        if (-not $Installed.ContainsKey($patch.InstalledKey)) { continue }
+        $info = Get-EmulatorPatchInfo $patch.Key
+        $fileName = Get-EmulatorPatchFileName $patch.Key
+        $label = if ($info -and $info.name) { [string]$info.name } else { $patch.Label + ' patch' }
+        $archive = Find-EmulatorPatchArchive $patch.Key
+        if (-not $archive) {
+            if ($info -and -not [string]::IsNullOrWhiteSpace([string]$info.url) -and -not [string]::IsNullOrWhiteSpace([string]$info.sha256)) {
+                $archive = Get-DownloadedFile ([string]$info.url) $fileName ([string]$info.sha256) $label
+            } else {
+                Fail ('The {0} zip was not found. Put {1} beside Install.ps1, or set its url and sha256 in sources.json.' -f $patch.Label, $fileName)
+            }
+        } elseif ($info -and -not [string]::IsNullOrWhiteSpace([string]$info.sha256)) {
+            $got = Get-Sha256 $archive
+            $want = ([string]$info.sha256).ToLowerInvariant()
+            if ($got -ne $want) { Fail ('Hash mismatch for {0}. Expected {1}, got {2}.' -f $fileName, $want, $got) }
+        }
+        Write-Host ('  Applying the {0} patch from {1}...' -f $patch.Label, $fileName)
+        $stage = Join-Path $script:CacheDir ('stage-patch-' + $patch.Key)
+        Expand-AppArchive $archive $stage $label
+        try {
+            $checkRel = $patch.Check -replace '/', '\'
+            if (-not (Test-Path -LiteralPath (Join-Path $stage $checkRel) -PathType Leaf)) { Fail ('The {0} zip is missing {1}.' -f $patch.Label, $patch.Check) }
+            Ensure-Dir $patch.DestDir
+            $destLeaf = Split-Path -Leaf $patch.DestDir
+            $copied = 0
+            foreach ($file in @(Get-ChildItem -LiteralPath $stage -Recurse -File -ErrorAction SilentlyContinue)) {
+                $rel = $file.FullName.Substring($stage.Length).TrimStart('\')
+                $top = ($rel -split '\\')[0]
+                if ($top -in @('README.txt', 'SHA256SUMS.txt', 'Patches')) { continue }
+                Copy-WithBackup $file.FullName (Join-Path $patch.DestDir $rel) ('Emulators\' + $destLeaf + '\' + $rel) | Out-Null
+                $copied++
+            }
+            if ($copied -eq 0) { Fail ('The {0} zip had no files to apply.' -f $patch.Label) }
+            $srcPatchDir = Join-Path $stage 'Patches'
+            if (Test-Path -LiteralPath $srcPatchDir -PathType Container) {
+                Ensure-Dir $patchDstDir
+                foreach ($file in @(Get-ChildItem -LiteralPath $srcPatchDir -File -ErrorAction SilentlyContinue)) {
+                    Copy-WithBackup $file.FullName (Join-Path $patchDstDir $file.Name) ('Emulator Fixes\Patches\' + $file.Name) | Out-Null
+                    $copiedPatches++
+                }
+            }
+            foreach ($name in @('README.txt', 'SHA256SUMS.txt')) {
+                $src = Join-Path $stage $name
+                if (Test-Path -LiteralPath $src -PathType Leaf) {
+                    Copy-WithBackup $src (Join-Path $fixesDir ($patch.Label + '-' + $name)) ('Emulator Fixes\' + $patch.Label + '-' + $name) | Out-Null
+                }
+            }
+            Write-Host ('  ' + $patch.Message)
+            $applied++
+        } finally {
+            if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+        }
     }
-    if (-not $archive) {
-        if ($info -and -not [string]::IsNullOrWhiteSpace([string]$info.url) -and -not [string]::IsNullOrWhiteSpace([string]$info.sha256)) {
-            $archive = Get-DownloadedFile ([string]$info.url) ([string]$info.file) ([string]$info.sha256) ([string]$info.name)
+    if ($applied -eq 0) {
+        Write-Host '  No emulator patches were needed.'
+    } elseif ($copiedPatches -gt 0) {
+        Write-Host ('  {0} emulator source patch(es) copied to {1}' -f $copiedPatches, $patchDstDir)
+    }
+}
+
+function Install-YoutubeTools([string]$ArcadeDestDir) {
+    if (-not $script:Sources -or -not ($script:Sources.PSObject.Properties.Name -contains 'youtubetools')) { return }
+    $tools = $script:Sources.youtubetools
+    if (-not $tools) { return }
+    $binDir = Join-Path $ArcadeDestDir 'bin'
+    Ensure-Dir $binDir
+
+    $yt = $tools.ytdlp
+    if ($yt -and -not [string]::IsNullOrWhiteSpace([string]$yt.url) -and -not [string]::IsNullOrWhiteSpace([string]$yt.sha256)) {
+        $target = Join-Path $binDir 'yt-dlp.exe'
+        $marker = Join-Path $binDir '.yt-dlp-version'
+        $have = ''
+        if (Test-Path -LiteralPath $marker -PathType Leaf) { $have = (Read-FileText $marker).Trim() }
+        if ((Test-Path -LiteralPath $target -PathType Leaf) -and ($have -eq [string]$yt.version)) {
+            Write-Host ('  yt-dlp {0} is already installed.' -f $yt.version)
         } else {
-            Fail ('The emulator fixes zip was not found. Put {0} beside Install.ps1.' -f $fileName)
+            $archive = Get-DownloadedFile ([string]$yt.url) ([string]$yt.file) ([string]$yt.sha256) ([string]$yt.name)
+            Copy-Item -LiteralPath $archive -Destination $target -Force
+            Write-Text $marker ([string]$yt.version) $script:Utf8NoBom
+            Write-Host ('  Installed yt-dlp {0}.' -f $yt.version)
         }
-    } elseif ($info -and -not [string]::IsNullOrWhiteSpace([string]$info.sha256)) {
-        $got = Get-Sha256 $archive
-        if ($got -ne ([string]$info.sha256).ToLowerInvariant()) { Fail ('Hash mismatch for {0}. Expected {1}, got {2}.' -f $fileName, ([string]$info.sha256).ToLowerInvariant(), $got) }
     }
-    Write-Host ('  Applying emulator fixes from {0}...' -f $fileName)
-    $stage = Join-Path $script:CacheDir 'stage-emulatorfixes'
-    Expand-AppArchive $archive $stage 'emulator fixes'
-    try {
-        foreach ($rel in @('PS2TV\pcsx2-qt.exe', 'Dolphin\Dolphin.exe', 'Xemu\xemu.exe', 'Project64\Plugin\GFX\GLideN64\GLideN64.dll', 'Patches')) {
-            if (-not (Test-Path -LiteralPath (Join-Path $stage $rel))) { Fail ('The emulator fixes zip is missing {0}.' -f $rel) }
-        }
-        if ($Installed.ContainsKey('PS2')) {
-            $srcDir = Join-Path $stage 'PS2TV'
-            Ensure-Dir $Ps2TvDir
-            foreach ($file in @(Get-ChildItem -LiteralPath $srcDir -Recurse -File -ErrorAction SilentlyContinue)) {
-                $rel = $file.FullName.Substring($srcDir.Length).TrimStart('\')
-                Copy-WithBackup $file.FullName (Join-Path $Ps2TvDir $rel) ('Emulators\PS2TV\' + $rel) | Out-Null
+
+    $ff = $tools.ffmpeg
+    if ($ff -and -not [string]::IsNullOrWhiteSpace([string]$ff.url) -and -not [string]::IsNullOrWhiteSpace([string]$ff.sha256)) {
+        $target = Join-Path $binDir 'ffmpeg.exe'
+        $marker = Join-Path $binDir '.ffmpeg-version'
+        $have = ''
+        if (Test-Path -LiteralPath $marker -PathType Leaf) { $have = (Read-FileText $marker).Trim() }
+        if ((Test-Path -LiteralPath $target -PathType Leaf) -and ($have -eq [string]$ff.version)) {
+            Write-Host ('  FFmpeg {0} is already installed.' -f $ff.version)
+        } else {
+            $archive = Get-DownloadedFile ([string]$ff.url) ([string]$ff.file) ([string]$ff.sha256) ([string]$ff.name)
+            $stage = Join-Path $script:CacheDir 'stage-youtubetools'
+            Expand-AppArchive $archive $stage ([string]$ff.name)
+            try {
+                $entry = ''
+                if ($ff.entry) { $entry = ([string]$ff.entry) -replace '/', '\' }
+                $src = Join-Path $stage $entry
+                if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+                    $found = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'ffmpeg-win*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1)
+                    if ($found.Count -eq 0) { $found = @(Get-ChildItem -LiteralPath $stage -Recurse -File -Filter 'ffmpeg*.exe' -ErrorAction SilentlyContinue | Select-Object -First 1) }
+                    if ($found.Count -gt 0) { $src = $found[0].FullName } else { Fail 'The FFmpeg archive did not contain ffmpeg.exe.' }
+                }
+                Copy-Item -LiteralPath $src -Destination $target -Force
+            } finally {
+                if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
             }
-            Write-Host '  PS2TV build applied (in-TV shared-memory output).'
+            Write-Text $marker ([string]$ff.version) $script:Utf8NoBom
+            Write-Host ('  Installed FFmpeg {0}.' -f $ff.version)
         }
-        if ($Installed.ContainsKey('GC')) {
-            Ensure-Dir $DolphinDir
-            Copy-WithBackup (Join-Path $stage 'Dolphin\Dolphin.exe') (Join-Path $DolphinDir 'Dolphin.exe') 'Emulators\Dolphin\Dolphin.exe' | Out-Null
-            Write-Host '  Dolphin TV build applied (in-TV shared-memory output).'
-        }
-        if ($Installed.ContainsKey('XBOX')) {
-            Ensure-Dir $XemuDir
-            foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $stage 'Xemu') -File -ErrorAction SilentlyContinue)) {
-                Copy-WithBackup $file.FullName (Join-Path $XemuDir $file.Name) ('Emulators\Xemu\' + $file.Name) | Out-Null
-            }
-            Write-Host '  Xemu TV build applied (in-TV shared-memory output and snapshot fixes).'
-        }
-        if ($Installed.ContainsKey('N64')) {
-            $glideDstDir = Join-Path $Project64Dir 'Plugin\GFX\GLideN64'
-            Ensure-Dir $glideDstDir
-            Copy-WithBackup (Join-Path $stage 'Project64\Plugin\GFX\GLideN64\GLideN64.dll') (Join-Path $glideDstDir 'GLideN64.dll') 'Emulators\Project64\Plugin\GFX\GLideN64\GLideN64.dll' | Out-Null
-            Write-Host '  Project64 GLideN64 TV plugin applied (in-TV shared-memory output).'
-        }
-        $fixesDir = Join-Path $ArcadeRoot 'Emulator Fixes'
-        $patchDstDir = Join-Path $fixesDir 'Patches'
-        Ensure-Dir $patchDstDir
-        foreach ($name in @('README.txt', 'SHA256SUMS.txt')) {
-            $src = Join-Path $stage $name
-            if (Test-Path -LiteralPath $src -PathType Leaf) {
-                Copy-WithBackup $src (Join-Path $fixesDir $name) ('Emulator Fixes\' + $name) | Out-Null
-            }
-        }
-        foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $stage 'Patches') -File -ErrorAction SilentlyContinue)) {
-            Copy-WithBackup $file.FullName (Join-Path $patchDstDir $file.Name) ('Emulator Fixes\Patches\' + $file.Name) | Out-Null
-        }
-        Write-Host ('  4 emulator source patches copied to {0}' -f $patchDstDir)
-    } finally {
-        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -1341,9 +1430,9 @@ function Invoke-XboxFilesStep([string]$XemuDir, [string]$RomsDir, [bool]$Keyboar
 # ------------------------------------------------------------------ ask for folders
 
 Write-Host "Jason's Arcade setup" -ForegroundColor Magenta
-Write-Host 'Follow the 9 steps in order. You can close Setup and run it again at any time; it keeps your games and settings.'
+Write-Host 'Follow the 11 steps in order. You can close Setup and run it again at any time; it keeps your games and settings.'
 
-Write-Chapter 1 9 'Choose Vodka, Larp or a different compatibility layer and your folders'
+Write-Chapter 1 11 'Choose Vodka, Larp or a different compatibility layer and your folders'
 $chosenType = [string]$GameType
 $gameInfo = $null
 
@@ -1483,24 +1572,57 @@ $arcadeFull = Get-NormalizedPath $ArcadeFolder
 $badArcade = (Test-PathInside $arcadeFull $gameRootFull) -or (Test-PathInside $gameRootFull $arcadeFull)
 if ($badArcade) { Fail ('Jason''s Arcade data must be beside the game folder, not inside or above it: {0}' -f $arcadeFull) }
 
-$requested = @($Emulators | ForEach-Object { ([string]$_) -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-if (-not $requested -or $requested.Count -eq 0) { $requested = @('PS2', 'Xbox', 'N64', 'GC') }
+Write-Chapter 2 11 'Choose the emulators to install'
+$emulatorChoices = @(
+    @{ Key = 'GC'; Name = 'GameCube / Wii' },
+    @{ Key = 'N64'; Name = 'N64' },
+    @{ Key = 'XBOX'; Name = 'Xbox' },
+    @{ Key = 'PS2'; Name = 'PS2' }
+)
+$requested = @()
+if ($PSBoundParameters.ContainsKey('Emulators')) {
+    $requested = @($Emulators | ForEach-Object { ([string]$_) -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if ($requested.Count -eq 0) { Fail 'Use -Emulators with at least one of PS2, Xbox, N64, or GC.' }
+}
 $wanted = @()
-foreach ($name in $requested) {
-    switch ($name.ToUpperInvariant()) {
-        'PS2' { $wanted += 'PS2' }
-        'XBOX' { $wanted += 'XBOX' }
-        'N64' { $wanted += 'N64' }
-        'GC' { $wanted += 'GC' }
-        'DOLPHIN' { $wanted += 'GC' }
-        'GAMECUBE' { $wanted += 'GC' }
-        'WII' { $wanted += 'GC' }
-        default { Fail ('Unknown emulator "{0}". Use PS2, Xbox, N64, GC/GameCube/Wii, or a comma list such as PS2,N64.' -f $name) }
+if ($requested.Count -gt 0 -or $Yes) {
+    if ($requested.Count -eq 0) { $requested = @('PS2', 'Xbox', 'N64', 'GC') }
+    foreach ($name in $requested) {
+        switch ($name.ToUpperInvariant()) {
+            'PS2' { $wanted += 'PS2' }
+            'XBOX' { $wanted += 'XBOX' }
+            'N64' { $wanted += 'N64' }
+            'GC' { $wanted += 'GC' }
+            'DOLPHIN' { $wanted += 'GC' }
+            'GAMECUBE' { $wanted += 'GC' }
+            'WII' { $wanted += 'GC' }
+            default { Fail ('Unknown emulator "{0}". Use PS2, Xbox, N64, GC/GameCube/Wii, or a comma list such as PS2,N64.' -f $name) }
+        }
+    }
+    $wanted = @($wanted | Select-Object -Unique)
+    $planEmulators = @($wanted | ForEach-Object { if ($_ -eq 'GC') { 'GameCube / Wii' } elseif ($_ -eq 'XBOX') { 'Xbox' } else { $_ } })
+    Write-Host ('  Selected emulators: {0}' -f ($planEmulators -join ', '))
+} else {
+    while ($true) {
+        Write-Host ''
+        Write-Host 'Available emulators:' -ForegroundColor Yellow
+        foreach ($choice in $emulatorChoices) { Write-Host ('  {0}' -f $choice.Name) }
+        Write-Host 'Type Y to install an emulator or N to skip it. Press Enter to use the default (Y).'
+        $picked = @()
+        foreach ($choice in $emulatorChoices) {
+            while ($true) {
+                $choiceAnswer = Read-Answer ('  {0} [Y/N]:' -f $choice.Name)
+                if ([string]::IsNullOrWhiteSpace($choiceAnswer) -or $choiceAnswer -match '^(y|yes)$') { $picked += $choice.Key; break }
+                if ($choiceAnswer -match '^(n|no)$') { break }
+                Write-Host '  Please type Y or N.' -ForegroundColor Yellow
+            }
+        }
+        if ($picked.Count -gt 0) { $wanted = $picked; break }
+        Write-Host '  Choose at least one emulator to install.' -ForegroundColor Yellow
     }
 }
-$wanted = @($wanted | Select-Object -Unique)
 
-Write-Chapter 2 9 'Basic package and play options'
+Write-Chapter 3 11 'Basic package and play options'
 
 $useKeyboardMouse = [bool]$KeyboardMouse
 if (-not $Yes -and -not $PSBoundParameters.ContainsKey('KeyboardMouse')) {
@@ -1547,7 +1669,7 @@ if ($gameInfo.Type -eq 'Other') { $gameDisplay = $gameInfo.ExePath }
 if ($gameInfo.Type -eq 'Other') { Write-Host ('  Game:         {0}' -f $gameDisplay) }
 else { Write-Host ('  Game:         {0} {1}' -f $gameInfo.Type, $gameDisplay) }
 Write-Host ("  Arcade data:  {0}" -f $arcadeFull)
-$planEmulators = @($wanted | ForEach-Object { if ($_ -eq 'GC') { 'GameCube/Wii' } else { $_ } })
+$planEmulators = @($wanted | ForEach-Object { if ($_ -eq 'GC') { 'GameCube / Wii' } elseif ($_ -eq 'XBOX') { 'Xbox' } else { $_ } })
 Write-Host ('  Emulators:    {0}' -f ($planEmulators -join ', '))
 $controlType = if ($useKeyboardMouse) { 'Keyboard' } else { 'Controller' }
 Write-Host ('  Control Type: {0}' -f $controlType)
@@ -1657,7 +1779,7 @@ if (-not $SkipMods) {
 
 # ------------------------------------------------------------------ python
 
-Write-Chapter 3 9 'Check Python (the Arcade needs it)'
+Write-Chapter 4 11 'Check Python (the Arcade needs it)'
 $pythonExe = $null
 $bundledPython = Join-Path (Join-Path $runtimeDir 'python') 'python.exe'
 if (-not $ForcePython) {
@@ -1712,7 +1834,7 @@ $cmdPath
 
 # ------------------------------------------------------------------ emulators
 
-Write-Chapter 4 9 'Download the emulators'
+Write-Chapter 5 11 'Download the selected emulators'
 $siteLinks = [ordered]@{}
 if ($wanted -contains 'PS2') { $siteLinks['PCSX2 (PS2)'] = 'https://pcsx2.net/downloads/' }
 if ($wanted -contains 'XBOX') { $siteLinks['Xemu (Xbox)'] = 'https://xemu.app/' }
@@ -1734,10 +1856,6 @@ if (-not $Yes) {
 $installed = @{}
 if ($wanted -contains 'PS2') {
     Install-EmulatorPackage 'ps2' $pcsx2Dir
-    $ps2tvInfo = $script:Sources.emulators.ps2tv
-    if ($ps2tvInfo -and -not [string]::IsNullOrWhiteSpace([string]$ps2tvInfo.url)) {
-        Install-EmulatorPackage 'ps2tv' $ps2tvDir
-    }
     $installed['PS2'] = $true
 }
 if ($wanted -contains 'XBOX') {
@@ -1753,16 +1871,19 @@ if ($wanted -contains 'GC') {
     $installed['GC'] = $true
 }
 
-# Apply the patched TV builds and source patches before writing emulator settings.
-Install-EmulatorFixes -Installed $installed -Ps2TvDir $ps2tvDir -DolphinDir $dolphinDir -XemuDir $xemuDir -Project64Dir $p64Dir -ArcadeRoot $arcadeFull
+if (-not $SkipMods) {
+    Write-Host '  Installing ViceTube tools (yt-dlp and ffmpeg)...'
+    Install-YoutubeTools $arcadeDestDir
+}
 
+# The TV patches are applied at the end of Setup, after the PS2 BIOS and Xbox files.
 $ps2tvExe = Join-Path $ps2tvDir 'pcsx2-qt.exe'
-$ps2UseTv = ($installed.ContainsKey('PS2') -and (Test-Path -LiteralPath $ps2tvExe -PathType Leaf))
-if ($ps2UseTv) { Write-Host ('  Custom PS2TV build installed at {0}; using in-TV mode.' -f $ps2tvDir) }
+$ps2UseTv = ($installed.ContainsKey('PS2') -and (Test-EmulatorPatchAvailable 'ps2'))
+if ($ps2UseTv) { Write-Host '  The PS2TV patch will be applied at the end of Setup; PS2 will use in-TV mode.' }
 
 # ------------------------------------------------------------------ emulator configs
 
-Write-Chapter 5 9 'Apply settings and fixes to the emulators'
+Write-Chapter 6 11 'Apply settings to the selected emulators'
 if ($installed.ContainsKey('PS2')) {
     if ($ps2UseTv) {
         $srcBios = Get-Ps2BiosFile (Join-Path $pcsx2Dir 'bios')
@@ -1786,20 +1907,20 @@ if ($installed.ContainsKey('N64')) {
     Set-Project64Config $p64Dir $romsN64 $useKeyboardMouse
     Write-Host '  Project64 settings ready (portable Config folder).'
 }
-$dolphinCopied = @(Set-DolphinControllerConfig)
-if ($dolphinCopied.Count -gt 0) {
-    Write-Host ('  Dolphin controller files copied to %APPDATA%\Dolphin Emulator\Config: {0}.' -f ($dolphinCopied -join ', '))
-} else {
-    Write-Host '  Dolphin controller files are already up to date.'
-}
-$dolphinConfigChanged = Set-DolphinConfig
-if ($dolphinConfigChanged) {
-    Write-Host '  Dolphin settings updated (1440p, 2560x1440 window, background input, exit confirmation off).'
-} else {
-    Write-Host '  Dolphin settings are already up to date.'
-}
 if ($installed.ContainsKey('GC')) {
-    Write-Host '  Dolphin TV mode ready (patched Dolphin.exe applied before Setup finishes).'
+    $dolphinCopied = @(Set-DolphinControllerConfig)
+    if ($dolphinCopied.Count -gt 0) {
+        Write-Host ('  Dolphin controller files copied to %APPDATA%\Dolphin Emulator\Config: {0}.' -f ($dolphinCopied -join ', '))
+    } else {
+        Write-Host '  Dolphin controller files are already up to date.'
+    }
+    $dolphinConfigChanged = Set-DolphinConfig
+    if ($dolphinConfigChanged) {
+        Write-Host '  Dolphin settings updated (1440p, 2560x1440 window, background input, exit confirmation off).'
+    } else {
+        Write-Host '  Dolphin settings are already up to date.'
+    }
+    Write-Host '  Dolphin TV mode ready (the Dolphin TV patch is applied at the end of Setup).'
 }
 Write-Host ('  Control Type: {0}' -f $controlType)
 Write-Host '  Resolution: the Arcade checks your game resolution (1080p, 1440p, 4K) each time a game starts and updates the emulator settings.'
@@ -1885,9 +2006,9 @@ if (-not $SkipMods) {
     Write-WithBackup $emulatorsJsonPath $emulatorJson 'Game\PS2VI\Arcade\emulators.json' $script:Utf8NoBom | Out-Null
 }
 
-# ------------------------------------------------------------------ PS2 BIOS (Step 6)
+# ------------------------------------------------------------------ PS2 BIOS (Step 7)
 
-Write-Chapter 6 9 'Get the PS2 BIOS (needed by PCSX2)'
+Write-Chapter 7 11 'Get the PS2 BIOS (needed by PCSX2)'
 $ps2BiosReady = $false
 if ($wanted -contains 'PS2') {
     $ps2BiosReady = Invoke-Ps2BiosStep $pcsx2Dir $ps2tvDir $ps2UseTv $Yes
@@ -1895,9 +2016,9 @@ if ($wanted -contains 'PS2') {
     Write-Host '  Skipped: PS2 was not selected.'
 }
 
-# ------------------------------------------------------------------ Xbox files (Step 7)
+# ------------------------------------------------------------------ Xbox files (Step 8)
 
-Write-Chapter 7 9 'Get the Xbox BIOS, MCPX boot ROM and hard disk (needed by Xemu)'
+Write-Chapter 8 11 'Get the Xbox BIOS, MCPX boot ROM and hard disk (needed by Xemu)'
 $xboxReady = $false
 if ($wanted -contains 'XBOX') {
     $xboxReady = Invoke-XboxFilesStep $xemuDir $romsXbox $useKeyboardMouse $Yes
@@ -1905,13 +2026,13 @@ if ($wanted -contains 'XBOX') {
     Write-Host '  Skipped: Xbox was not selected.'
 }
 
-# ------------------------------------------------------------------ ROMs (Step 8)
+# ------------------------------------------------------------------ ROMs (Step 9)
 
-Write-Chapter 8 9 'Get your games (ROMs)'
+Write-Chapter 9 11 'Get your games (ROMs)'
 $romUrl = 'https://vimm.net/vault'
 Write-Host "Jason's Arcade does not include games, BIOS files, or Xbox hard-drive images."
 Write-Host ('  ROM website: ' + $romUrl) -ForegroundColor Yellow
-Write-Host '  On that page, select the appropriate console on the left side (PlayStation 2, Xbox or N64).'
+Write-Host '  On that page, select the appropriate console on the left side (PlayStation 2, Xbox, N64, GameCube or Wii).'
 Write-Host '  Choose a title using the alphabet at the top, or from the popular options below.'
 Write-Host '  Choose the correct file type, and check the national flag next to the release name to make sure it is the correct region.'
 Write-Host '  (For example, the US flag means the game is meant for North America and is playable in English.)'
@@ -1926,11 +2047,18 @@ if (-not $Yes) {
     if ($openRom -notmatch '^(n|no)$') { Open-External $romUrl }
 }
 
+# ------------------------------------------------------------------ emulator patches (Step 10)
+
+Write-Chapter 10 11 'Apply the emulator patches to the selected emulators'
+Install-EmulatorPatches -Installed $installed -Ps2TvDir $ps2tvDir -DolphinDir $dolphinDir -XemuDir $xemuDir -Project64Dir $p64Dir -ArcadeRoot $arcadeFull
+
 # ------------------------------------------------------------------ check
 
-Write-Chapter 9 9 'Check and finish'
-Set-DolphinConfig | Out-Null
-Set-DolphinControllerConfig | Out-Null
+Write-Chapter 11 11 'Check and finish'
+if ($installed.ContainsKey('GC')) {
+    Set-DolphinConfig | Out-Null
+    Set-DolphinControllerConfig | Out-Null
+}
 $arcadeCheck = $arcadeScript
 if ($SkipMods -and -not (Test-Path -LiteralPath $arcadeCheck -PathType Leaf)) {
     $arcadeCheck = Join-Path $arcadeSourceDir 'tv_arcade.py'
@@ -2044,9 +2172,11 @@ if ($script:BackupRoot -and (Test-Path -LiteralPath $script:BackupRoot)) {
 Write-Host ''
 Write-Host 'Setup finished.'
 Write-Host ''
-Write-Host ''
-Write-Host 'Dolphin (GameCube / Wii): controller settings are already copied. Open Dolphin.exe by itself only if you want to change them.' -ForegroundColor Green
-Write-Host '  Controller guide for Xbox or similar controllers: ' -ForegroundColor Green -NoNewline
-Write-Host $script:DolphinControllerGuide -ForegroundColor Blue
+if ($installed.ContainsKey('GC')) {
+    Write-Host ''
+    Write-Host 'Dolphin (GameCube / Wii): controller settings are already copied. Open Dolphin.exe by itself only if you want to change them.' -ForegroundColor Green
+    Write-Host '  Controller guide for Xbox or similar controllers: ' -ForegroundColor Green -NoNewline
+    Write-Host $script:DolphinControllerGuide -ForegroundColor Blue
+}
 Write-Host ''
 Write-Host ('To get started, add your legally owned game files to the correct ROMS folders, boot up your main game using your Compatibility Layer .exe, go to your house in game, start Jason''s PS5, then press {0}.' -f $consolePress) -ForegroundColor Magenta

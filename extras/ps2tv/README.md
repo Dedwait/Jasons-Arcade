@@ -38,26 +38,26 @@ Setup creates `portable.txt` and portable `inis\PCSX2.ini` for `Emulators\PS2TV\
 
 The PS2TV patch sends a fixed 2560x1440 RGBA picture with a shadow-only contrast curve (0.35) with clean highlights (covers and the arcade UI are unchanged) through `Local\PS2VI-TV`. The Arcade UI is drawn at the detected game resolution. In controller mode the Arcade runs PS2TV and the game scales the 1440p picture to fit the TV screen, like the other direct TV builds. Official PCSX2 window capture (the default) captures at 2560x1440 and fits the picture to the game screen. When PS2TV is configured and official PCSX2 is available, the Arcade uses official PCSX2 automatically in keyboard/mouse mode only.
 
-To return to official PCSX2, delete the `PS2TV` folder and run `Setup.cmd` again. If you configured a PS2TV download in `sources.json`, clear its `url` first.
+To return to official PCSX2, delete the `PS2TV` folder and run `Setup.cmd` again. If you configured the PS2 patch download in `sources.json`, clear `emulatorpatches.ps2.url` first.
 
 ## Publish a build for automatic setup
 
-New players do not have the custom build unless it is included in the setup download. You can package it once on the PC that has it:
+New players do not have the custom build unless they download its patch ZIP beside the main release. You can package all four emulator patch ZIPs once on the PC that has the builds:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Package-PS2TV.ps1 -Source "D:\Vodka\PS2TEST\pcsx2\bin"
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\Package-EmulatorPatches.ps1
 ```
 
-The tool creates `PS2TV-2.8.2-tv.zip` with `pcsx2-qt.exe` and its runtime DLLs at the top level. It removes `.pdb` debug symbols, `.bak` backups, logs, `portable.txt`, and local config/save folders. It also prints the SHA-256 hash.
+The tool creates `Jasons-Arcade-Patch-PS2TV.zip` (with `pcsx2-qt.exe` and its runtime DLLs at the top level, its source patch in `Patches\`, `README.txt`, and `SHA256SUMS.txt`) beside the release folder, plus the Dolphin, Xemu, and Project64 patch ZIPs. It removes `.pdb` debug symbols, `.bak` backups, logs, `portable.txt`, and local config/save folders. It also prints each SHA-256 hash.
 
-Upload that ZIP as an asset on a GitHub Release. Then set these fields in `sources.json` under `emulators.ps2tv`:
+Upload `Jasons-Arcade-Patch-PS2TV.zip` as an asset on a GitHub Release. Then set these fields in `sources.json` under `emulatorpatches.ps2`:
 
 ```json
-"url": "https://github.com/<owner>/<repo>/releases/download/<tag>/PS2TV-2.8.2-tv.zip",
-"sha256": "<hash printed by Package-PS2TV.ps1>"
+"url": "https://github.com/<owner>/<repo>/releases/download/<tag>/Jasons-Arcade-Patch-PS2TV.zip",
+"sha256": "<hash printed by Package-EmulatorPatches.ps1>"
 ```
 
-When `url` and `sha256` are filled, Setup downloads and unpacks the ZIP into `Emulators\PS2TV\` and switches PS2 to in-TV mode automatically. Leave `url` empty to disable the download and use official PCSX2 unless a local PS2TV folder exists.
+When `url` and `sha256` are filled, Setup downloads the ZIP and unpacks it into `Emulators\PS2TV\` when PS2 is selected, and switches PS2 to in-TV mode automatically. Leave `url` empty to disable the download and use official PCSX2 unless a PS2TV copy sits beside `Install.ps1` or a local PS2TV folder exists.
 
 ## Build from source
 
