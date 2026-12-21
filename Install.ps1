@@ -375,7 +375,18 @@ function Install-EmulatorPackage([string]$Key, [string]$DestDir) {
         if ($wrapped.Count -eq 1) { $sourceRoot = $wrapped[0].FullName }
     }
     Ensure-Dir $DestDir
-    Copy-Item -Path (Join-Path $sourceRoot '*') -Destination $DestDir -Recurse -Force
+    $keepConfigExt = @('.ini', '.cfg', '.toml', '.xcc')
+    foreach ($dir in @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -Directory -Force -ErrorAction SilentlyContinue)) {
+        $relDir = $dir.FullName.Substring($sourceRoot.Length).TrimStart('\')
+        Ensure-Dir (Join-Path $DestDir $relDir)
+    }
+    foreach ($file in @(Get-ChildItem -LiteralPath $sourceRoot -Recurse -File -Force -ErrorAction SilentlyContinue)) {
+        $relFile = $file.FullName.Substring($sourceRoot.Length).TrimStart('\')
+        $destFile = Join-Path $DestDir $relFile
+        # Keep existing emulator settings and controller/keyboard files.
+        if (($keepConfigExt -contains $file.Extension.ToLowerInvariant()) -and (Test-Path -LiteralPath $destFile -PathType Leaf)) { continue }
+        Copy-Item -LiteralPath $file.FullName -Destination $destFile -Force
+    }
     Remove-Item -LiteralPath $stage -Recurse -Force
     if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
         Fail ('{0} did not contain {1}.' -f $info.name, $exeName)
@@ -472,7 +483,9 @@ function Install-EmulatorPatches {
                 $rel = $file.FullName.Substring($stage.Length).TrimStart('\')
                 $top = ($rel -split '\\')[0]
                 if ($top -in @('README.txt', 'SHA256SUMS.txt', 'Patches')) { continue }
-                Copy-WithBackup $file.FullName (Join-Path $patch.DestDir $rel) ('Emulators\' + $destLeaf + '\' + $rel) | Out-Null
+                $patchDestFile = Join-Path $patch.DestDir $rel
+                if ((@('.ini', '.cfg', '.toml', '.xcc') -contains $file.Extension.ToLowerInvariant()) -and (Test-Path -LiteralPath $patchDestFile -PathType Leaf)) { continue }
+                Copy-WithBackup $file.FullName $patchDestFile ('Emulators\' + $destLeaf + '\' + $rel) | Out-Null
                 $copied++
             }
             if ($copied -eq 0) { Fail ('The {0} zip had no files to apply.' -f $patch.Label) }
@@ -828,6 +841,10 @@ function Get-Pcsx2KeyboardBindings {
 
 function Add-Pcsx2KeyboardBindings([string]$Text, [bool]$Enabled = $true) {
     $bindings = Get-Pcsx2KeyboardBindings
+    $names = ($bindings.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
+    $existingPattern = '^\s*(' + $names + ')\s*=\s*(Keyboard/|Pointer-)'
+    # Keyboard mode: keep the user's keyboard/mouse bindings when they are already there.
+    if ($Enabled -and ($Text -match ('(?m)' + $existingPattern))) { return $Text }
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($l in ($Text -split "`r?`n")) { $lines.Add($l) }
     $start = -1
@@ -847,10 +864,8 @@ function Add-Pcsx2KeyboardBindings([string]$Text, [bool]$Enabled = $true) {
         $start = $lines.Count - 2
         $end = $lines.Count
     }
-    $names = ($bindings.Keys | ForEach-Object { [regex]::Escape($_) }) -join '|'
-    $pattern = '^\s*(' + $names + ')\s*=\s*(Keyboard/|Pointer-)'
     for ($i = $end - 1; $i -gt $start; $i--) {
-        if ($lines[$i] -match $pattern) { $lines.RemoveAt($i) }
+        if ($lines[$i] -match $existingPattern) { $lines.RemoveAt($i) }
     }
     if (-not $Enabled) { return ($lines -join "`r`n") }
     $end = $lines.Count
@@ -926,6 +941,8 @@ function Set-NRageKeyboardControls([string]$Text, [bool]$Enabled = $true) {
         'Button=0 16 1F 0 5',
         'Button=0 17 11 0 5'
     )
+    # Keyboard mode: keep the user's keyboard bindings when they are already there.
+    if ($Enabled -and ($Text -match '(?m)^\s*Button\s*=\s*0\s')) { return $Text }
     $lines = New-Object System.Collections.Generic.List[string]
     foreach ($l in ($Text -split "`r?`n")) { $lines.Add($l) }
     $start = -1
@@ -1077,6 +1094,8 @@ function Set-DolphinControllerConfig {
         $src = Join-Path (Join-Path $script:Here 'config') $name
         if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { Fail ('Missing Dolphin controller config: {0}' -f $src) }
         $dst = Join-Path $configDir $name
+        # Keep the user's controller settings when the file is already there.
+        if (Test-Path -LiteralPath $dst -PathType Leaf) { continue }
         if (Copy-WithBackup $src $dst ('Dolphin\Config\' + $name)) { $copied += $name }
     }
     return $copied
@@ -1128,7 +1147,7 @@ function Set-DolphinConfig {
     }
     $gfxValues = @(
         @('Hardware', 'VSync', 'True'),
-        @('Settings', 'InternalResolution', '4'),
+        @('Settings', 'InternalResolution', '3'),
         @('Hacks', 'ImmediateXFBEnable', 'True')
     )
     foreach ($v in $gfxValues) {
@@ -1912,11 +1931,11 @@ if ($installed.ContainsKey('GC')) {
     if ($dolphinCopied.Count -gt 0) {
         Write-Host ('  Dolphin controller files copied to %APPDATA%\Dolphin Emulator\Config: {0}.' -f ($dolphinCopied -join ', '))
     } else {
-        Write-Host '  Dolphin controller files are already up to date.'
+        Write-Host '  Dolphin controller files are already there; kept them.'
     }
     $dolphinConfigChanged = Set-DolphinConfig
     if ($dolphinConfigChanged) {
-        Write-Host '  Dolphin settings updated (1440p, 2560x1440 window, background input, exit confirmation off).'
+        Write-Host '  Dolphin settings updated (1080p internal, 2560x1440 window, background input, exit confirmation off).'
     } else {
         Write-Host '  Dolphin settings are already up to date.'
     }
@@ -1961,6 +1980,7 @@ if ($installed.ContainsKey('XBOX')) {
         roms = $romsXbox
         covers = $coversXbox
         kind = 'tv'
+        start_fullscreen = $true
         exts = @('.iso', '.xiso')
         args = @('-dvd_path', '{game}')
         cover_url = 'https://raw.githubusercontent.com/libretro-thumbnails/Microsoft_-_Xbox/master/Named_Boxarts/{title}.png'
@@ -2151,7 +2171,7 @@ if ($installed.ContainsKey('PS2')) {
     else { Write-Host ('  PS2 BIOS:     MISSING - add a PS2 BIOS .bin to ' + (Join-Path $pcsx2Dir 'bios') + ' and run Setup.cmd again.') -ForegroundColor Yellow }
 }
 if ($installed.ContainsKey('XBOX')) {
-    Write-Host '  Xbox:         Xemu TV build (in-TV shared memory)'
+    Write-Host '  Xbox:         Xemu TV build (opens in full screen by default)'
     if ($xboxReady) { Write-Host '  Xbox files:   found and configured' -ForegroundColor Green }
     else { Write-Host ('  Xbox files:   MISSING - add the Flash ROM, MCPX boot ROM and hard disk to ' + (Join-Path $xemuDir 'bios') + ' and \hdd, then run Setup.cmd again.') -ForegroundColor Yellow }
 }

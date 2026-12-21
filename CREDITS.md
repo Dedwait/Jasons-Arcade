@@ -12,15 +12,15 @@ The files in `modfiles\` and the TV-mod changes come from **bbc-mods**:
 | --- | --- |
 | `modfiles\xinput1_4.dll` | Universal loader proxy. For Vodka it goes in the game root; for Larp it goes in `bin\`. |
 | `modfiles\bbc_mods.dll` | Mod loader. For Vodka it goes in the game root; for Larp it goes in `bin\`. |
-| `modfiles\mods\custom_radio.dll` | Custom Radio with the TV changes (`TV-App.txt`, TV arcade frames, launch tile, dynamic-resolution live picture up to 3840x2160, keyboard Arcade hotkey, and game pause while the arcade or emulator is open on the TV page). Built from the patched source below. |
+| `modfiles\mods\custom_radio.dll` | Custom Radio with the TV changes (`TV-App.txt`, TV arcade frames, launch tile, dynamic-resolution live picture up to 3840x2160 refreshed up to 30 times per second, keyboard Arcade hotkey, game pause after a 5-second settle time while the arcade or emulator is open on the TV page, live low-VRAM and CPU Vodka settings lowered while the Arcade is open (render scale, ray-traced shadows, streamed texture budgets, crowd/traffic, draw distance, texture detail) and restored on exit, and idle when the TV page is closed). Built from the patched source below. |
 
 SHA-256 of the included mod files:
 
-- `xinput1_4.dll`: `d04c3cff298fedc6443cb8486bfea9fc3b29e34f5562196eb3334f10360263d6`
+- `xinput1_4.dll`: `a0516f35ec2e46b47f426ed64b92d1a44300ce9da80cfb8ceafe3c803e7b6a1c`
 - `bbc_mods.dll`: `4b326cb8d7d2e894f6126b8e2a67e0f8e94a252dacba2b4ad6e0b8d87a316c02`
-- `custom_radio.dll`: `683131725bd80bc22ec5b93e88c8efb96ce2fb29434cc6d687ce445fb933199a`
+- `custom_radio.dll`: `91326e5fd19721f43257749adffa3ad711ce6b28680e00cb8a2773dfbc536c66`
 
-The TV changes are in `extras\bbc-mods\bbc-mods-tv-mod.patch`. It applies to bbc-mods commit `772501c` in `mods/custom-radio/src` and adds `pad.rs` and `tv.rs` plus small changes in `icons.rs`, `lib.rs`, and `radio.rs`. To build the same DLL:
+The TV changes are in `extras\bbc-mods\bbc-mods-tv-mod.patch`. It applies to bbc-mods commit `772501c`. It adds `mods/custom-radio/src/pad.rs` and `mods/custom-radio/src/tv.rs`, small changes in `icons.rs`, `lib.rs`, and `radio.rs`, and loader changes in `loader/src/lib.rs` (reuse a mod DLL that is already loaded by file name, and catch the title image by DLL notification when another mod replaces the loader import). The same patch builds both `custom_radio.dll` and `xinput1_4.dll`.
 
 1. Check out bbc-mods commit `772501c`.
 2. Apply `extras\bbc-mods\bbc-mods-tv-mod.patch` to the bbc-mods repository root.
@@ -66,7 +66,7 @@ The optional patch `extras\project64-tv\gliden64-tv.patch` adds the shared-memor
   - URL: `https://github.com/xemu-project/xemu/releases/download/v0.8.141/xemu-0.8.141-windows-x86_64.zip`
   - SHA-256: `41e17e305b5b3e80d3a6d4336000077b362a2e38689684fd682a87090682a1c5`
 
-The release includes `Jasons-Arcade-Patch-Xemu.zip` beside the main release ZIP, which contains the patched `xemu.exe`, its runtime DLLs, and its source patch; Setup downloads the official Xemu release and applies the patch when Xbox is selected.
+The release includes `Jasons-Arcade-Patch-Xemu.zip` beside the main release ZIP, which contains the patched `xemu.exe`, its runtime DLLs, and its source patch; Setup downloads the official Xemu release and applies the patch when Xbox is selected. The Arcade opens Xbox in true fullscreen by default. Press F11 to show it on the in-game TV picture instead, or set `"start_fullscreen": false` in the Xbox entry of `PS2VI\Arcade\emulators.json`.
 
 ## Dolphin
 

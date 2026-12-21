@@ -115,7 +115,7 @@ fpuFullMode = false
 
 
 [EmuCore/GS]
-UpscaleMultiplier = 4
+UpscaleMultiplier = 3
 VsyncEnable = false
 DisableMailboxPresentation = false
 ExtendedUpscalingMultipliers = false
@@ -213,7 +213,7 @@ OsdScale = 100
 OsdMessagesPos = 1
 OsdPerformancePos = 3
 Renderer = -1
-upscale_multiplier = 4
+upscale_multiplier = 3
 hw_mipmap = true
 accurate_blending_unit = 1
 filter = 2

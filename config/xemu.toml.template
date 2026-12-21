@@ -10,7 +10,7 @@ port1_driver = 'usb-xbox-gamepad'
 port1 = '{{PORT1}}'
 
 [display.quality]
-surface_scale = 3
+surface_scale = 2
 
 [display.window]
 startup_size = '2560x1440'

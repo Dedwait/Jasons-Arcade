@@ -3,6 +3,6 @@ PostProcessingShader =
 [Hardware]
 VSync = True
 [Settings]
-InternalResolution = 4
+InternalResolution = 3
 [Hacks]
 ImmediateXFBEnable = True

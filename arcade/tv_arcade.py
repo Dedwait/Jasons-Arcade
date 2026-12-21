@@ -19,6 +19,11 @@ Pad (Xbox layout):
              X start fresh        B back to the emulators
   In a game: hold LT + Down for 1 s -> back to the arcade (PCSX2 saves state on exit)
              LB + RB + L3 + R3 (held 2 s) -> close the emulator and go back to the game page
+  Fullscreen: F11 toggles true fullscreen on the player's monitor (also while ViceTube
+             runs); ViceTube's View controller button toggles the same window.
+             Xbox (Xemu) turns true fullscreen on by itself when a game starts and off
+             when Xemu closes, unless its emulators.json entry sets start_fullscreen
+             to false.
 
 Mouse on the Emulators and Games screens (all modes): a drawn white pointer moves
 with the mouse and hides after 4 s without movement. Hold the pointer on a side
@@ -67,8 +72,8 @@ except Exception as _yt_exc:
 
 W, H = 1920, 1080
 # The arcade layout is drawn on a 1920x1080 canvas, then scaled to OUT_W x OUT_H: the game's
-# current output resolution (1080p, 1440p or 4K). Emulators run at 1440p and the TV scales
-# the picture to fit the screen.
+# current output resolution (1080p, 1440p or 4K). Emulators use lower internal resolutions
+# and windows to save VRAM; the TV scales the picture to fit the screen.
 OUT_W, OUT_H = W, H
 EMU_W, EMU_H = 2560, 1440
 CAP_W, CAP_H = EMU_W, EMU_H
@@ -106,6 +111,8 @@ SHM_NAME = "Local\\PS2VI-TV"
 SHM_MAGIC = 0x54563250
 SHM_HEADER = 64
 DEFAULT_ARCADE_VK = 0x76  # F7
+FULLSCREEN_KEY = "F11"
+FULLSCREEN_VK = 0x7A  # F11
 NEON_PINK = (255, 45, 170)
 MOUSE_IDLE_SECONDS = 4.0
 HOVER_SELECT_DELAY = 0.35
@@ -479,7 +486,7 @@ def _xemu_toml_path(emu):
 
 
 def apply_emulator_resolution(emu, width, height, log):
-    """Set every emulator to 1440p; the TV picture is scaled to fit the screen."""
+    """Set emulator render/window sizes to save VRAM; the TV scales the picture."""
     target_w, target_h = EMU_W, EMU_H
     exe = emu.get("exe") or ""
     emu_dir = os.path.dirname(exe)
@@ -488,16 +495,16 @@ def apply_emulator_resolution(emu, width, height, log):
     try:
         if emu.get("pcsx2") or exe_name.startswith("pcsx2") or "ps2" in name:
             ini = _pcsx2_ini_path(emu)
-            mult = 4  # 4x native = 2560x1440
+            mult = 3  # 3x native = 1080p internal
             if set_ini_section_values(ini, "EmuCore/GS", {
                 "UpscaleMultiplier": mult,
                 "upscale_multiplier": mult,
             }, log):
-                log("PCSX2 set to 1440p (upscale {}x) in {}".format(mult, ini))
+                log("PCSX2 set to 1080p (upscale {}x) in {}".format(mult, ini))
         elif exe_name == "xemu.exe":
             toml = _xemu_toml_path(emu)
-            if set_ini_section_values(toml, "display.quality", {"surface_scale": 3}, log):
-                log("Xemu internal resolution set to 1440p (surface_scale 3) in {}".format(toml))
+            if set_ini_section_values(toml, "display.quality", {"surface_scale": 2}, log):
+                log("Xemu internal resolution set to 1280x960 (surface_scale 2) in {}".format(toml))
             if set_ini_section_values(toml, "display.window", {
                 "startup_size": "'2560x1440'",
                 "last_width": target_w,
@@ -505,25 +512,26 @@ def apply_emulator_resolution(emu, width, height, log):
             }, log):
                 log("Xemu window set to 2560x1440 in {}".format(toml))
         elif exe_name == "project64.exe":
+            p64_w, p64_h = 1920, 1080
             glide = os.path.join(emu_dir, "Plugin", "GFX", "GLideN64", "GLideN64.ini")
             if set_ini_section_values(glide, "User", {
-                "video\\windowedWidth": target_w,
-                "video\\windowedHeight": target_h,
-                "video\\fullscreenWidth": target_w,
-                "video\\fullscreenHeight": target_h,
+                "video\\windowedWidth": p64_w,
+                "video\\windowedHeight": p64_h,
+                "video\\fullscreenWidth": p64_w,
+                "video\\fullscreenHeight": p64_h,
             }, log):
-                log("Project64 window set to 2560x1440 in {}".format(glide))
+                log("Project64 window set to 1920x1080 in {}".format(glide))
             cfg = os.path.join(emu_dir, "Config", "Project64.cfg")
             if set_ini_section_values(cfg, "Rom Browser", {
-                "Left": 0, "Top": 0, "Width": target_w, "Height": target_h,
+                "Left": 0, "Top": 0, "Width": p64_w, "Height": p64_h,
             }, log):
-                log("Project64 browser set to 2560x1440 in {}".format(cfg))
+                log("Project64 browser set to 1920x1080 in {}".format(cfg))
         elif exe_name == "dolphin.exe":
             user_dir = _dolphin_user_dir(emu)
             gfx = os.path.join(user_dir, "Config", "GFX.ini")
             dolphin_ini = os.path.join(user_dir, "Config", "Dolphin.ini")
-            if set_ini_section_values(gfx, "Settings", {"InternalResolution": 4}, log):
-                log("Dolphin internal resolution set to 1440p in {}".format(gfx))
+            if set_ini_section_values(gfx, "Settings", {"InternalResolution": 3}, log):
+                log("Dolphin internal resolution set to 1080p in {}".format(gfx))
             if set_ini_section_values(dolphin_ini, "Display", {
                 "Fullscreen": "False",
                 "RenderWindowWidth": target_w,
@@ -1434,6 +1442,496 @@ class FrameOut:
         if write_file:
             rgba = view if view is not None else cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGBA)
             write_live_data(np.ascontiguousarray(rgba).tobytes(), self.w, self.h)
+
+
+class _WNDCLASSEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.UINT), ("style", wintypes.UINT),
+        ("lpfnWndProc", ctypes.c_void_p), ("cbClsExtra", ctypes.c_int),
+        ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HANDLE),
+        ("hIcon", wintypes.HANDLE), ("hCursor", wintypes.HANDLE),
+        ("hbrBackground", wintypes.HANDLE), ("lpszMenuName", wintypes.LPCWSTR),
+        ("lpszClassName", wintypes.LPCWSTR), ("hIconSm", wintypes.HANDLE),
+    ]
+
+
+class _MSG(ctypes.Structure):
+    _fields_ = [
+        ("hwnd", wintypes.HWND), ("message", wintypes.UINT),
+        ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
+        ("time", wintypes.DWORD), ("pt", wintypes.POINT),
+    ]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+        ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+        ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+        ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+        ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+        ("biClrImportant", wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+class _PAINTSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("hdc", ctypes.c_void_p), ("fErase", wintypes.BOOL),
+        ("rcPaint", wintypes.RECT), ("fRestore", wintypes.BOOL),
+        ("fIncUpdate", wintypes.BOOL), ("rgbReserved", ctypes.c_ubyte * 32),
+    ]
+
+
+class FullscreenMirror:
+    """Shows the live TV picture on the player's whole monitor (true fullscreen).
+
+    The window is borderless, topmost, click-through and never takes focus, so an
+    emulator keeps the keyboard/mouse and the game keeps the pad. F11 toggles it,
+    and ViceTube's View button calls toggle() too. Frames come from the same
+    Local\\PS2VI-TV shared memory that feeds the in-game TV picture.
+    """
+
+    def __init__(self, log):
+        self.log = log
+        self._lock = threading.Lock()
+        self._active = False
+        self._stop = threading.Event()
+        self._hwnd = None
+        self._class_name = ""
+        self._wndproc = None
+        self._user32 = ctypes.WinDLL("user32", use_last_error=True)
+        self._gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+        self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._timer = None
+        self._mem_dc = None
+        self._dib = None
+        self._dib_old = None
+        self._dib_view = None
+        self._dib_size = None
+        self._setup_api()
+        self._thread = threading.Thread(target=self._run, name="arcade-fullscreen", daemon=True)
+        self._thread.start()
+
+    def _setup_api(self):
+        u, g, k = self._user32, self._gdi32, self._k32
+        u.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
+        u.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+        u.BeginPaint.restype = ctypes.c_void_p
+        u.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(_PAINTSTRUCT)]
+        u.EndPaint.restype = wintypes.BOOL
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT,
+                                     wintypes.WPARAM, wintypes.LPARAM)
+        self._WNDPROC = WNDPROC
+
+        def wndproc(hwnd, msg, wp, lp):
+            if msg == 0x0084:  # WM_NCHITTEST: let clicks go to the window below
+                return -1
+            if msg == 0x000F:  # WM_PAINT: we draw straight to the window DC
+                ps = _PAINTSTRUCT()
+                hdc = u.BeginPaint(hwnd, ctypes.byref(ps))
+                if hdc:
+                    u.EndPaint(hwnd, ctypes.byref(ps))
+                return 0
+            return u.DefWindowProcW(hwnd, msg, wp, lp)
+
+        self._wndproc = WNDPROC(wndproc)
+        u.RegisterClassExW.argtypes = [ctypes.POINTER(_WNDCLASSEXW)]
+        u.RegisterClassExW.restype = ctypes.c_ushort
+        u.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HANDLE]
+        u.UnregisterClassW.restype = wintypes.BOOL
+        u.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
+                                      wintypes.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wintypes.HWND, wintypes.HANDLE,
+                                      wintypes.HANDLE, ctypes.c_void_p]
+        u.CreateWindowExW.restype = wintypes.HWND
+        u.DestroyWindow.argtypes = [wintypes.HWND]
+        u.DestroyWindow.restype = wintypes.BOOL
+        u.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u.ShowWindow.restype = wintypes.BOOL
+        u.SetWindowPos.argtypes = [wintypes.HWND, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_int, wintypes.UINT]
+        u.SetWindowPos.restype = wintypes.BOOL
+        u.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD,
+                                                 ctypes.c_ubyte, wintypes.DWORD]
+        u.SetLayeredWindowAttributes.restype = wintypes.BOOL
+        u.PeekMessageW.argtypes = [ctypes.POINTER(_MSG), wintypes.HWND, wintypes.UINT,
+                                   wintypes.UINT, wintypes.UINT]
+        u.PeekMessageW.restype = wintypes.BOOL
+        u.TranslateMessage.argtypes = [ctypes.POINTER(_MSG)]
+        u.DispatchMessageW.argtypes = [ctypes.POINTER(_MSG)]
+        u.DispatchMessageW.restype = ctypes.c_ssize_t
+        u.GetAsyncKeyState.argtypes = [ctypes.c_int]
+        u.GetAsyncKeyState.restype = ctypes.c_short
+        u.GetForegroundWindow.restype = wintypes.HWND
+        u.GetDesktopWindow.restype = wintypes.HWND
+        u.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u.MonitorFromWindow.restype = wintypes.HANDLE
+        u.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_MONITORINFO)]
+        u.GetMonitorInfoW.restype = wintypes.BOOL
+        u.GetSystemMetrics.argtypes = [ctypes.c_int]
+        u.GetSystemMetrics.restype = ctypes.c_int
+        u.GetDC.argtypes = [wintypes.HWND]
+        u.GetDC.restype = ctypes.c_void_p
+        u.ReleaseDC.argtypes = [wintypes.HWND, ctypes.c_void_p]
+        u.ReleaseDC.restype = ctypes.c_int
+
+        k.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k.GetModuleHandleW.restype = wintypes.HANDLE
+        k.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k.OpenFileMappingW.restype = wintypes.HANDLE
+        k.MapViewOfFile.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                    wintypes.DWORD, ctypes.c_size_t]
+        k.MapViewOfFile.restype = ctypes.c_void_p
+        k.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+        k.UnmapViewOfFile.restype = wintypes.BOOL
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        k.CloseHandle.restype = wintypes.BOOL
+
+        g.CreateSolidBrush.argtypes = [wintypes.DWORD]
+        g.CreateSolidBrush.restype = wintypes.HANDLE
+        g.DeleteObject.argtypes = [wintypes.HANDLE]
+        g.DeleteObject.restype = wintypes.BOOL
+        g.SetStretchBltMode.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        g.SetStretchBltMode.restype = ctypes.c_int
+        g.PatBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_int, wintypes.DWORD]
+        g.PatBlt.restype = wintypes.BOOL
+        g.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+        g.CreateCompatibleDC.restype = ctypes.c_void_p
+        g.DeleteDC.argtypes = [ctypes.c_void_p]
+        g.DeleteDC.restype = wintypes.BOOL
+        g.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.POINTER(_BITMAPINFO),
+                                       wintypes.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                       ctypes.c_void_p, wintypes.DWORD]
+        g.CreateDIBSection.restype = ctypes.c_void_p
+        g.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        g.SelectObject.restype = ctypes.c_void_p
+        g.BitBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                             ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                             wintypes.DWORD]
+        g.BitBlt.restype = wintypes.BOOL
+        g.StretchBlt.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, wintypes.DWORD]
+        g.StretchBlt.restype = wintypes.BOOL
+
+        k.CreateWaitableTimerExW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                             wintypes.DWORD, wintypes.DWORD]
+        k.CreateWaitableTimerExW.restype = wintypes.HANDLE
+        k.SetWaitableTimer.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_int64),
+                                       wintypes.LONG, ctypes.c_void_p, ctypes.c_void_p,
+                                       wintypes.BOOL]
+        k.SetWaitableTimer.restype = wintypes.BOOL
+        k.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k.WaitForSingleObject.restype = wintypes.DWORD
+
+    def is_active(self):
+        with self._lock:
+            return self._active
+
+    def toggle(self):
+        with self._lock:
+            self._active = not self._active
+            return self._active
+
+    def set_active(self, on):
+        with self._lock:
+            self._active = bool(on)
+            return self._active
+
+    def close(self):
+        self._stop.set()
+        t = getattr(self, "_thread", None)
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=1.5)
+
+    def _safe_log(self, msg):
+        try:
+            self.log(msg)
+        except Exception:
+            pass
+
+    def _monitor_rect(self):
+        u = self._user32
+        fg = u.GetForegroundWindow() or u.GetDesktopWindow()
+        mon = u.MonitorFromWindow(fg, 2)  # MONITOR_DEFAULTTONEAREST
+        if mon:
+            info = _MONITORINFO()
+            info.cbSize = ctypes.sizeof(info)
+            if u.GetMonitorInfoW(mon, ctypes.byref(info)):
+                r = info.rcMonitor
+                w, h = r.right - r.left, r.bottom - r.top
+                if w >= 100 and h >= 100:
+                    return [r.left, r.top, w, h]
+        return [0, 0, max(100, u.GetSystemMetrics(0)), max(100, u.GetSystemMetrics(1))]
+
+    def _wait(self, timer, ms):
+        if timer:
+            due = ctypes.c_int64(-int(ms) * 10000)
+            if self._k32.SetWaitableTimer(timer, ctypes.byref(due), 0, None, None, 0):
+                self._k32.WaitForSingleObject(timer, int(ms) + 50)
+                return
+        time.sleep(ms / 1000.0)
+
+    def _free_surface(self):
+        g = self._gdi32
+        self._dib_view = None
+        if self._mem_dc and self._dib:
+            try:
+                g.SelectObject(self._mem_dc, self._dib_old or None)
+            except Exception:
+                pass
+        if self._dib:
+            try:
+                g.DeleteObject(self._dib)
+            except Exception:
+                pass
+        if self._mem_dc:
+            try:
+                g.DeleteDC(self._mem_dc)
+            except Exception:
+                pass
+        self._mem_dc = None
+        self._dib = None
+        self._dib_old = None
+        self._dib_size = None
+
+    def _ensure_surface(self, width, height):
+        """A reusable memory bitmap in the frame size; return its BGRA view."""
+        if self._dib_size == (width, height) and self._dib_view is not None:
+            return self._dib_view
+        g = self._gdi32
+        self._free_surface()
+        bmi = _BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = width
+        bmi.bmiHeader.biHeight = -height  # top-down rows
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = 0  # BI_RGB
+        bmi.bmiHeader.biSizeImage = width * height * 4
+        bits = ctypes.c_void_p()
+        mem_dc = g.CreateCompatibleDC(None)
+        if not mem_dc:
+            return None
+        dib = g.CreateDIBSection(None, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not dib or not bits.value:
+            g.DeleteDC(mem_dc)
+            return None
+        old = g.SelectObject(mem_dc, dib)
+        raw = (ctypes.c_ubyte * (width * height * 4)).from_address(bits.value)
+        view = np.ctypeslib.as_array(raw).reshape(height, width, 4)
+        self._mem_dc = mem_dc
+        self._dib = dib
+        self._dib_old = old
+        self._dib_view = view
+        self._dib_size = (width, height)
+        return view
+
+    def _run(self):
+        u, g, k = self._user32, self._gdi32, self._k32
+        hinst = None
+        brush = None
+        class_ok = False
+        try:
+            # A high-resolution waitable timer gives short waits without raising the
+            # system-wide timer rate (timeBeginPeriod).
+            timer = k.CreateWaitableTimerExW(None, None, 0x00000002, 0x1F0003)
+            self._timer = timer or None
+            hinst = k.GetModuleHandleW(None)
+            self._class_name = "PS2VI-Fullscreen-{}".format(os.getpid())
+            brush = g.CreateSolidBrush(0)
+            wc = _WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(wc)
+            wc.lpfnWndProc = ctypes.cast(self._wndproc, ctypes.c_void_p)
+            wc.hInstance = hinst
+            wc.hbrBackground = brush
+            wc.lpszClassName = self._class_name
+            if not u.RegisterClassExW(ctypes.byref(wc)):
+                raise OSError("RegisterClassExW failed ({})".format(ctypes.get_last_error()))
+            class_ok = True
+            ex_style = (0x00000008  # WS_EX_TOPMOST
+                        | 0x00000080  # WS_EX_TOOLWINDOW
+                        | 0x00080000  # WS_EX_LAYERED (click-through)
+                        | 0x00000020  # WS_EX_TRANSPARENT
+                        | 0x08000000)  # WS_EX_NOACTIVATE
+            hwnd = u.CreateWindowExW(ex_style, self._class_name, "Jason's Arcade Fullscreen",
+                                     0x80000000, 0, 0, 1, 1, None, None, hinst, None)
+            if not hwnd:
+                raise OSError("CreateWindowExW failed ({})".format(ctypes.get_last_error()))
+            self._hwnd = hwnd
+            u.SetLayeredWindowAttributes(hwnd, 0, 255, 2)  # LWA_ALPHA
+            self._loop()
+        except Exception as exc:
+            self._safe_log("true fullscreen window failed: {}".format(exc))
+        finally:
+            hwnd = self._hwnd
+            if hwnd:
+                try:
+                    u.ShowWindow(hwnd, 0)
+                except Exception:
+                    pass
+                try:
+                    u.DestroyWindow(hwnd)
+                except Exception:
+                    pass
+                self._hwnd = None
+            if class_ok and hinst and self._class_name:
+                try:
+                    u.UnregisterClassW(self._class_name, hinst)
+                except Exception:
+                    pass
+            if brush:
+                try:
+                    g.DeleteObject(brush)
+                except Exception:
+                    pass
+            try:
+                self._free_surface()
+            except Exception:
+                pass
+            if self._timer:
+                try:
+                    k.CloseHandle(self._timer)
+                except Exception:
+                    pass
+                self._timer = None
+
+    def _loop(self):
+        u, k = self._user32, self._k32
+        msg = _MSG()
+        prev_key = bool(u.GetAsyncKeyState(FULLSCREEN_VK) & 0x8000)
+        was_active = False
+        last_seq = -1
+        last_dims = None
+        bgra = None
+        timer = self._timer
+        rgba_view = None
+        rect = [0, 0, 1, 1]
+        last_topmost = 0.0
+        force_draw = False
+        shm_handle = None
+        shm_view = None
+        try:
+            while not self._stop.is_set():
+                while u.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    u.TranslateMessage(ctypes.byref(msg))
+                    u.DispatchMessageW(ctypes.byref(msg))
+                now = time.monotonic()
+                down = bool(u.GetAsyncKeyState(FULLSCREEN_VK) & 0x8000)
+                if down and not prev_key:
+                    self.toggle()
+                prev_key = down
+                active = self.is_active()
+                if active != was_active:
+                    if active:
+                        rect = self._monitor_rect()
+                        u.ShowWindow(self._hwnd, 4)  # SW_SHOWNOACTIVATE
+                        u.SetWindowPos(self._hwnd, HWND_TOPMOST, rect[0], rect[1], rect[2], rect[3],
+                                       0x0040 | 0x0010)  # SWP_SHOWWINDOW | SWP_NOACTIVATE
+                        last_topmost = now
+                        force_draw = True
+                        self._safe_log("true fullscreen on ({}x{})".format(rect[2], rect[3]))
+                    else:
+                        u.ShowWindow(self._hwnd, 0)
+                        self._safe_log("true fullscreen off")
+                    was_active = active
+                if active and self._hwnd:
+                    if now - last_topmost >= 1.0:
+                        u.SetWindowPos(self._hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                       0x0001 | 0x0002 | 0x0010)  # NOSIZE|NOMOVE|NOACTIVATE
+                        last_topmost = now
+                    if shm_view is None:
+                        shm_handle = k.OpenFileMappingW(0x0004, False, SHM_NAME)
+                        if shm_handle:
+                            shm_view = k.MapViewOfFile(shm_handle, 0x0004, 0, 0, 0)
+                            if not shm_view:
+                                k.CloseHandle(shm_handle)
+                                shm_handle = None
+                    if shm_view:
+                        def u32(off):
+                            return ctypes.c_uint32.from_address(shm_view + off).value
+
+                        if u32(20) == 0 and u32(0) == SHM_MAGIC and u32(16) == 0:
+                            width, height = u32(4), u32(8)
+                            seq = u32(12)
+                            valid = (160 <= width <= MAX_OUT_W and 90 <= height <= MAX_OUT_H
+                                     and seq != 0)
+                            if valid and (force_draw or seq != last_seq
+                                          or last_dims != (width, height)):
+                                bytes_n = width * height * 4
+                                if rgba_view is None or last_dims != (width, height):
+                                    raw = (ctypes.c_ubyte * bytes_n).from_address(shm_view + SHM_HEADER)
+                                    rgba_view = np.ctypeslib.as_array(raw).reshape(height, width, 4)
+                                bgra = self._ensure_surface(width, height)
+                                converted = False
+                                if bgra is not None and u32(20) == 0 and u32(12) == seq:
+                                    if cv2 is not None:
+                                        try:
+                                            cv2.cvtColor(rgba_view, cv2.COLOR_RGBA2BGRA, dst=bgra)
+                                            converted = True
+                                        except Exception:
+                                            converted = False
+                                    if not converted:
+                                        bgra[..., 0] = rgba_view[..., 2]
+                                        bgra[..., 1] = rgba_view[..., 1]
+                                        bgra[..., 2] = rgba_view[..., 0]
+                                        bgra[..., 3] = 255
+                                    if (u32(12) == seq and u32(20) == 0 and u32(0) == SHM_MAGIC
+                                            and u32(4) == width and u32(8) == height and u32(16) == 0):
+                                        self._paint(width, height, rect)
+                                        last_seq = seq
+                                        last_dims = (width, height)
+                                        force_draw = False
+                self._wait(timer, 8 if active else 15)
+        finally:
+            if shm_view:
+                try:
+                    k.UnmapViewOfFile(shm_view)
+                except Exception:
+                    pass
+            if shm_handle:
+                try:
+                    k.CloseHandle(shm_handle)
+                except Exception:
+                    pass
+
+    def _paint(self, width, height, rect):
+        u, g = self._user32, self._gdi32
+        hwnd = self._hwnd
+        mem_dc = self._mem_dc
+        if not hwnd or not mem_dc:
+            return
+        mw, mh = rect[2], rect[3]
+        hdc = u.GetDC(hwnd)
+        if not hdc:
+            return
+        try:
+            scale = min(mw / float(width), mh / float(height))
+            dw, dh = max(1, int(round(width * scale))), max(1, int(round(height * scale)))
+            dx, dy = (mw - dw) // 2, (mh - dh) // 2
+            if dw != mw or dh != mh:
+                g.PatBlt(hdc, 0, 0, mw, mh, 0x00000042)  # BLACKNESS
+            if dw == width and dh == height:
+                g.BitBlt(hdc, dx, dy, dw, dh, mem_dc, 0, 0, 0x00CC0020)  # SRCCOPY
+            else:
+                g.SetStretchBltMode(hdc, 3)  # COLORONCOLOR
+                g.StretchBlt(hdc, dx, dy, dw, dh, mem_dc, 0, 0, width, height,
+                             0x00CC0020)  # SRCCOPY
+        finally:
+            u.ReleaseDC(hwnd, hdc)
 
 
 # ---------------------------------------------------------------- music
@@ -2904,6 +3402,7 @@ def main():
         e["count"] = len(e["games"])
 
     out = FrameOut(log, OUT_W, OUT_H)
+    fullscreen = FullscreenMirror(log)
     music = Music(MUSIC_FILE, log)
     video = make_background(BG_FILE, log)
 
@@ -2914,6 +3413,7 @@ def main():
     active_emu = None
     active_game = None
     capture = None
+    auto_fullscreen = False
 
     mouse = None
     if _MouseInput is not None:
@@ -3314,7 +3814,8 @@ def main():
                                 exit_to_game = False
                                 try:
                                     app = YoutubeApp(out, log, keyboard_mouse, arcade_vk,
-                                                     key_down, touch_marker, youtube_should_exit)
+                                                     key_down, touch_marker, youtube_should_exit,
+                                                     fullscreen=fullscreen)
                                     exit_to_game = bool(app.run())
                                 except Exception as exc:
                                     log("ViceTube failed: {}".format(exc))
@@ -3364,6 +3865,13 @@ def main():
                                 log("keyboard/mouse mode: PS2TV's hidden window cannot receive keyboard input and official PCSX2 was not found")
                         apply_emulator_resolution(play_emu, OUT_W, OUT_H, log)
                         proc = launch(play_emu, game, use_resume, log)
+                        xemu_fullscreen = (os.path.basename(str(play_emu.get("exe") or "")).lower()
+                                            == "xemu.exe"
+                                            and play_emu.get("start_fullscreen", True) is not False)
+                        if xemu_fullscreen and proc is not None:
+                            fullscreen.set_active(True)
+                            auto_fullscreen = True
+                            log("xemu: full screen mode on by default")
                         active_emu = play_emu
                         active_game = game
                         mode = "game"
@@ -3418,6 +3926,10 @@ def main():
                     if capture is not None:
                         capture.stop()
                         capture = None
+                    if auto_fullscreen:
+                        fullscreen.set_active(False)
+                        auto_fullscreen = False
+                        log("xemu: full screen mode off")
                     proc = None
                     active_emu = None
                     active_game = None
@@ -3433,6 +3945,10 @@ def main():
                     if capture is not None:
                         capture.stop()
                         capture = None
+                    if auto_fullscreen:
+                        fullscreen.set_active(False)
+                        auto_fullscreen = False
+                        log("xemu: full screen mode off")
                     close_emulator(proc, log, active_emu, active_game)
                     proc = None
                     active_emu = None
@@ -3463,11 +3979,14 @@ def main():
                         if combo_since is None:
                             combo_since = now
                         elif (now - combo_since) * 1000.0 >= COMBO_HOLD_MS:
-                            log("leave combo held (buttons {:#06x} for {:.0f} ms)".format(
-                                buttons, (now - combo_since) * 1000.0))
+                            log("leave combo held (buttons {:#06x} for {:.0f} ms)".format(buttons, (now - combo_since) * 1000.0))
                             if capture is not None:
                                 capture.stop()
                                 capture = None
+                            if auto_fullscreen:
+                                fullscreen.set_active(False)
+                                auto_fullscreen = False
+                                log("xemu: full screen mode off")
                             close_emulator(proc, log, active_emu, active_game)
                             proc = None
                             active_emu = None
@@ -3485,6 +4004,10 @@ def main():
                             if capture is not None:
                                 capture.stop()
                                 capture = None
+                            if auto_fullscreen:
+                                fullscreen.set_active(False)
+                                auto_fullscreen = False
+                                log("xemu: full screen mode off")
                             close_emulator(proc, log, active_emu, active_game)
                             proc = None
                             active_emu = None
@@ -3503,6 +4026,10 @@ def main():
         try:
             if capture is not None:
                 capture.stop()
+        except Exception:
+            pass
+        try:
+            fullscreen.close()
         except Exception:
             pass
         try:

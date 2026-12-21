@@ -1,3 +1,128 @@
+diff --git a/loader/src/lib.rs b/loader/src/lib.rs
+index d2ccd94..8dc621b 100644
+--- a/loader/src/lib.rs
++++ b/loader/src/lib.rs
+@@ -51,6 +51,7 @@ static ORIG_LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
+ static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
+ static TITLE_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+ static ENTRY_INSTALLED: AtomicBool = AtomicBool::new(false);
++static NOTIF_CAUGHT: AtomicBool = AtomicBool::new(false);
+ static MODS_LOADED: AtomicBool = AtomicBool::new(false);
+ 
+ // ---------------------------------------------------------------------------------------------
+@@ -361,6 +362,12 @@ unsafe extern "system" fn hook_load_library_ex_w(
+ unsafe extern "system" fn title_entry_trampoline(param: *mut c_void) -> u32 {
+     let base = TITLE_BASE.load(Ordering::Acquire);
+     let tls_idx = TITLE_TLS_INDEX.load(Ordering::Acquire);
++    if NOTIF_CAUGHT.swap(false, Ordering::AcqRel) {
++        log_line(&format!(
++            "caught title image at {base:#x} (tls_index={tls_idx}) by DLL notification; armed one-shot entry hook at {:#x}",
++            base + TITLE_ENTRY_RVA
++        ));
++    }
+     let entry_addr = base + TITLE_ENTRY_RVA;
+ 
+     // 1) Restore the exact original 14 bytes of the game's entry point.
+@@ -442,8 +449,20 @@ fn load_and_init_mod_dlls(base: usize, tls_idx: u32) {
+ 
+     type InitFn = unsafe extern "C" fn(usize, u32);
+     for dll_path in candidates {
+-        let wide: Vec<u16> = dll_path.as_os_str().encode_wide().chain(Some(0)).collect();
+-        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
++        // Reuse a copy that another mod folder already loaded (same file name), so a plugin like
++        // ViceHook is never loaded twice; still call its bbc_mod_init export when it has one.
++        let name_wide: Vec<u16> = dll_path
++            .file_name()
++            .map(|n| n.to_os_string())
++            .unwrap_or_default()
++            .encode_wide()
++            .chain(Some(0))
++            .collect();
++        let mut h = unsafe { GetModuleHandleW(name_wide.as_ptr()) };
++        if h.is_null() {
++            let wide: Vec<u16> = dll_path.as_os_str().encode_wide().chain(Some(0)).collect();
++            h = unsafe { LoadLibraryW(wide.as_ptr()) };
++        }
+         if h.is_null() {
+             log_line(&format!(
+                 "failed to load {}: {}",
+@@ -468,6 +487,59 @@ fn load_and_init_mod_dlls(base: usize, tls_idx: u32) {
+     }
+ }
+ 
++// ---------------------------------------------------------------------------------------------
++// Fallback title catch by loader DLL notification. Another mod (ViceHook) can replace the host's
++// LoadLibraryExW import slot after this DLL patches it, so the IAT hook may never see the title.
++
++#[repr(C)]
++struct LdrDllNotificationData {
++    flags: u32,
++    _pad: u32,
++    full_dll_name: *const c_void,
++    base_dll_name: *const c_void,
++    dll_base: *mut c_void,
++    size_of_image: u32,
++    _pad2: u32,
++}
++
++type DllNotificationFn = unsafe extern "system" fn(u32, *const LdrDllNotificationData, *mut c_void);
++
++type RegisterDllNotificationFn = unsafe extern "system" fn(
++    u32,
++    DllNotificationFn,
++    *mut c_void,
++    *mut *mut c_void,
++) -> i32;
++
++/// Runs under the loader lock, so it only identifies the image, reads its TLS index and arms the
++/// one-shot entry hook. It loads no DLLs.
++unsafe extern "system" fn dll_notification(
++    reason: u32,
++    data: *const LdrDllNotificationData,
++    _context: *mut c_void,
++) {
++    if reason != 1 || data.is_null() || ENTRY_INSTALLED.load(Ordering::Acquire) {
++        return;
++    }
++    let base = unsafe { (*data).dll_base } as usize;
++    if base == 0 {
++        return;
++    }
++    if let Some(tls_idx) = unsafe { inspect_title_image(base) } {
++        TITLE_BASE.store(base, Ordering::Release);
++        TITLE_TLS_INDEX.store(tls_idx, Ordering::Release);
++        if unsafe { arm_one_shot_entry_hook(base) } {
++            if !ENTRY_INSTALLED.swap(true, Ordering::AcqRel) {
++                NOTIF_CAUGHT.store(true, Ordering::Release);
++            }
++        } else {
++            log_line(&format!(
++                "caught title image at {base:#x} by DLL notification but VirtualProtect failed"
++            ));
++        }
++    }
++}
++
+ // ---------------------------------------------------------------------------------------------
+ // DllMain
+ 
+@@ -480,6 +552,16 @@ pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *m
+         unsafe { DisableThreadLibraryCalls(hinst) };
+         // Patch ONLY `larp.exe`'s IAT slot for `LoadLibraryExW` (no LoadLibraryW inside DllMain!).
+         let _ = unsafe { patch_host_iat_load_library_ex_w() };
++        // Resolve ntdll's DLL notification API without loading a DLL inside DllMain.
++        let ntdll_w = [0x6e, 0x74, 0x64, 0x6c, 0x6c, 0x2e, 0x64, 0x6c, 0x6c, 0];
++        let ntdll = unsafe { GetModuleHandleW(ntdll_w.as_ptr()) };
++        if !ntdll.is_null() {
++            if let Some(p) = unsafe { GetProcAddress(ntdll, b"LdrRegisterDllNotification\0".as_ptr()) } {
++                let register: RegisterDllNotificationFn = unsafe { std::mem::transmute(p) };
++                let mut cookie: *mut c_void = std::ptr::null_mut();
++                let _ = unsafe { register(0, dll_notification, std::ptr::null_mut(), &mut cookie) };
++            }
++        }
+     }
+     1
+ }
 diff --git a/mods/custom-radio/src/icons.rs b/mods/custom-radio/src/icons.rs
 index 35dc05f..65f6218 100644
 --- a/mods/custom-radio/src/icons.rs
@@ -43,10 +168,10 @@ index 63a8a30..9325aa1 100644
              .with_target(false)
 diff --git a/mods/custom-radio/src/pad.rs b/mods/custom-radio/src/pad.rs
 new file mode 100644
-index 0000000..070d19a
+index 0000000..49e5178
 --- /dev/null
 +++ b/mods/custom-radio/src/pad.rs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,136 @@
 +//! Holds the game's controller still while the TV screen shows a live picture.
 +//!
 +//! `XInputEnable(false)` makes every controller read in this program return a neutral state:
@@ -163,6 +288,11 @@ index 0000000..070d19a
 +    None
 +}
 +
++/// True while this mod holds the game's controller still.
++pub fn is_held() -> bool {
++    HELD.load(Ordering::Relaxed)
++}
++
 +/// Holds the game's controller still (`true`), or gives it back (`false`).
 +pub fn set_held(held: bool) {
 +    if HELD.swap(held, Ordering::AcqRel) == held {
@@ -200,10 +330,10 @@ index d07c4af..a6b88ef 100644
      wheel::install(base);
 diff --git a/mods/custom-radio/src/tv.rs b/mods/custom-radio/src/tv.rs
 new file mode 100644
-index 0000000..1cefeeb
+index 0000000..03d6b92
 --- /dev/null
 +++ b/mods/custom-radio/src/tv.rs
-@@ -0,0 +1,1473 @@
+@@ -0,0 +1,2575 @@
 +//! Live picture on the TV console screens inside the minigames.
 +//!
 +//! The game asks the UI image loader for a screen's tiled texture picture (`LoadTiledTextureImage`,
@@ -230,8 +360,8 @@ index 0000000..1cefeeb
 +//! releases the token if the camera hook stops running.
 +
 +use std::path::PathBuf;
-+use std::sync::Mutex;
-+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex};
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 +
 +use crate::sdk;
 +
@@ -277,6 +407,14 @@ index 0000000..1cefeeb
 +const ARCADE_MARKER: &str = "arcade-running.on";
 +const ARCADE_MARKER_FRESH_MS: u64 = 4000;
 +const ARCADE_KEY_COOLDOWN_MS: u64 = 2500;
++/// Let the game run this long after the low-VRAM settings are applied, so the title can
++/// re-request streamed textures, before the pause token freezes the world.
++const VRAM_SETTLE_MS: u64 = 5_000;
++/// TEST: true disables the game pause, so the game stays running while the low-VRAM
++/// settings are observed. Set false to restore the pause.
++const TEST_NO_GAME_PAUSE: bool = false;
++/// Order for the test: crowd/traffic and draw distance first, texture detail last.
++const VRAM_PRE_TEXTURE_MS: u64 = 300;
 +
 +/// One RGBA TV picture. The arcade sends 1080p, 1440p or 4K; the old PS2TV build sends 1920x1080.
 +#[derive(Clone)]
@@ -323,6 +461,81 @@ index 0000000..1cefeeb
 +/// `push rsi; push rdi; sub rsp, 0xF8`
 +const ENTRY_PROPAGATE_FRAME: &[u8] = &[0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00];
 +
++/// `frame_settings_mgr_needs_update(manager) -> bool` (Vodka 0.7.6 / game build 1.0.2.1):
++/// `mov edx, [rcx+840h]; mov al, 1`. Gives us the title's live settings manager.
++const RVA_SETTINGS_NEEDS_UPDATE: usize = 0x004F_6C90;
++const ENTRY_SETTINGS_NEEDS_UPDATE: &[u8] = &[0x8B, 0x91, 0x40, 0x08, 0x00, 0x00, 0xB0, 0x01];
++/// The title's current 0x6F8-byte settings block starts at manager + 0x848.
++const SETTINGS_CURRENT_AT: usize = 0x848;
++/// Draw-distance f32 fields in the block: grass_lod, lod_scale, small_cull_threshold.
++const DRAW_DISTANCE_FIELDS: [usize; 3] = [0x518, 0x524, 0x55C];
++/// Ray-traced shadow fields in the block (title build 1.0.2.1): rt_directional_shadows (i32)
++/// at 0x588, rt_local_shadows (i32) at 0x58C, rt_lod_light_shadows (u8) at 0x590,
++/// rt_dynamic_shadows (u8) at 0x591. The layer lists all four as live fields.
++const RT_QUALITY_FIELDS: [usize; 2] = [0x588, 0x58C];
++const RT_BOOL_FIELDS: [usize; 2] = [0x590, 0x591];
++
++/// Vodka 0.7.6 layer (main module) live upscaler settings: the render scale asked for (f32
++/// bits), the upscaler asked for, and what the title last took (scale bits | upscaler << 32).
++/// Checked at run time before use; a different build disables the change safely.
++const LAYER_ASKED_SCALE: usize = 0x0148_16F0;
++const LAYER_ASKED_UPSCALER: usize = 0x0148_16F4;
++const LAYER_TAKEN: usize = 0x0148_17C8;
++/// Render scale while the arcade is open: 1/3 of the output (about 848x480 at 2560x1440).
++const ARCADE_RENDER_SCALE_BITS: u32 = 0x3EAA_AAAB;
++
++/// Layer `present_params` (Vodka 0.7.6): resolves the swap chain's (sync interval, flags)
++/// from the cached `LARP_VSYNC` flag. Its value byte (a bool inside the flag's OnceLock)
++/// is read each present: 1 makes every present wait for the screen refresh, 0 does not.
++/// Checked against the code signature; a different build disables the switch safely.
++const RVA_LAYER_PRESENT_PARAMS: usize = 0x005D_EB30;
++const ENTRY_LAYER_PRESENT_PARAMS: &[u8] = &[
++    0x48, 0x83, 0xEC, 0x68, 0x8B, 0x05, 0xE6, 0x3A, 0x6C, 0x01, 0x85, 0xC0, 0x75, 0x3C, 0x80,
++    0x3D, 0xDF, 0x3A, 0x6C, 0x01, 0x00,
++];
++const LAYER_VSYNC_VALUE: usize = 0x01CA_2624;
++
++/// Title settings block fields and manager offsets for the live frame-rate cap
++/// (build 1.0.2.1): `video.frameRateLimit` at block + 0x660, block size 0x6F8,
++/// manager pending and restart-pending flags, and the vtable slot of its set call.
++const FRAME_RATE_FIELD: usize = 0x660;
++const SETTINGS_BLOCK_SIZE: usize = 0x6F8;
++const MANAGER_PENDING_FLAG_AT: usize = 0x2488;
++const MANAGER_RESTART_FLAG_AT: usize = 0x248B;
++const MANAGER_SET_SLOT: usize = 0x40;
++/// Game frame-rate cap while the arcade is open (frames per second). Set while the game is
++/// still unpaused in the settle time, so its settings update applies it before the pause.
++const PAUSED_FRAME_CAP: u32 = 30;
++
++/// TEST: the title's streamed-texture pager counters and the ten stream category budgets
++/// (u64 bytes each, build 1.0.2.1): g_mem_stream_pool_used, g_mem_stream_pool_budget and
++/// g_mem_stream_category_budgets. Lowering the category budgets makes the title lower the
++/// level caps of its lowest-priority streamed textures by itself.
++const TEX_POOL_USED: usize = 0x098D_26D8;
++const TEX_POOL_BUDGET: usize = 0x09C3_E060;
++const STREAM_CATEGORY_BUDGETS: usize = 0x098D_26E0;
++const STREAM_CATEGORIES: usize = 10;
++
++/// The layer's live `texture_detail` handler in `ours()` (Vodka 0.7.6): clamps 0..2 and
++/// swaps the streamed-texture drop count. Verified before use; disabled if the build differs.
++const RVA_TEXTURE_DROP_CASE: usize = 0x007D_0564;
++const TEXTURE_DROP_CASE_BYTES: &[u8] = &[
++    0xB9, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x42, 0xC8, 0x31, 0xC0,
++    0x41, 0xF6, 0xC0, 0x01, 0x0F, 0x45, 0xC1, 0x89, 0x45, 0xE4,
++    0x48, 0x89, 0xC1, 0x48, 0x87, 0x0D,
++];
++const RVA_TEXTURE_DROP_DISP: usize = 0x007D_057E;
++const RVA_TEXTURE_DROP_AFTER: usize = 0x007D_0582;
++const TEXTURE_DROP_AFTER_BYTES: &[u8] = &[0x48, 0x39, 0xC1];
++
++/// Population density hooks at the start of `.text` (Vodka 0.7.6): five tiny naked
++/// functions with `pushfq; sub rsp,0x20; call [orig]; vmulss xmm0,xmm0,[scale]`.
++const POP_SCAN_RVA: usize = 0x1000;
++const POP_SCAN_LEN: usize = 0x2000;
++const POP_SIG_START: &[u8] = &[0x9C, 0x48, 0x83, 0xEC, 0x20, 0xFF, 0x15];
++const POP_SIG_VMUL: &[u8] = &[0xC5, 0xFA, 0x59, 0x05];
++const POP_SIG_END: &[u8] = &[0x48, 0x83, 0xC4, 0x20, 0x9D, 0xC3];
++
 +/// Scaleform 4.x `Image_R8G8B8A8` format enum.
 +const SF_IMAGE_R8G8B8A8: u32 = 1;
 +
@@ -330,14 +543,11 @@ index 0000000..1cefeeb
 +const RELOAD_MS: u64 = 33;
 +/// How long one live frame keeps the game's controller held still.
 +const LIVE_HOLD_MS: u64 = 2000;
-+/// Safety cap: stop refreshing after this many reloads in one session.
-+const MAX_RELOADS: u32 = 240_000;
 +
 +static BASE: AtomicUsize = AtomicUsize::new(0);
 +static ORIG_SCREEN_LOAD: AtomicUsize = AtomicUsize::new(0);
 +static INSTALLED: AtomicBool = AtomicBool::new(false);
 +static SERVES: AtomicU32 = AtomicU32::new(0);
-+static RELOADS: AtomicU32 = AtomicU32::new(0);
 +static LAST_RELOAD_MS: AtomicU64 = AtomicU64::new(0);
 +/// One reload at a time. The script tick runs on several worker threads, and two calls into the
 +/// game's screen load at the same time crash the game.
@@ -367,10 +577,83 @@ index 0000000..1cefeeb
 +static LAST_FREEZE_CHECK_MS: AtomicU64 = AtomicU64::new(0);
 +static PAUSE_TOKEN: Mutex<usize> = Mutex::new(0);
 +static FREEZE_OP: Mutex<()> = Mutex::new(());
++/// True while a TV console page is open. Set by the game's screen load, cleared when it closes.
++static SCREEN_OPEN: AtomicBool = AtomicBool::new(false);
++/// Only one thread runs the tick body at a time: the script tick runs on several worker threads.
++static TICK_BUSY: AtomicBool = AtomicBool::new(false);
++/// Throttle times for the cheap checks in the tick.
++static HOTKEY_CHECK_MS: AtomicU64 = AtomicU64::new(0);
++static KEY_READ_MS: AtomicU64 = AtomicU64::new(0);
++static KEY_VK: AtomicU32 = AtomicU32::new(0);
++static LAUNCH_CHECK_MS: AtomicU64 = AtomicU64::new(0);
++/// Arcade and overlay marker state, read from disk at most every 100 ms and only while active.
++static FLAGS_CHECK_MS: AtomicU64 = AtomicU64::new(0);
++static ARCADE_ON: AtomicBool = AtomicBool::new(false);
++static OVERLAY_ON: AtomicBool = AtomicBool::new(false);
++/// Poll throttle for the program from TV-App.txt and its window focus.
++static APP_POLL_MS: AtomicU64 = AtomicU64::new(0);
++static APP_FOCUS_NEXT_MS: AtomicU64 = AtomicU64::new(0);
++static FIRST_SERVE_LOGGED: AtomicBool = AtomicBool::new(false);
++static FIRST_RELOAD_LOGGED: AtomicBool = AtomicBool::new(false);
++/// Live low-VRAM settings while the arcade/emulator is on the TV page.
++static ORIG_SETTINGS_NEEDS_UPDATE: AtomicUsize = AtomicUsize::new(0);
++static RENDER_SCALE_SAVED: Mutex<Option<u32>> = Mutex::new(None);
++static RENDER_SCALE_DISABLED: AtomicBool = AtomicBool::new(false);
++static FRAME_CAP_SAVED: Mutex<Option<u32>> = Mutex::new(None);
++static FRAME_CAP_DISABLED: AtomicBool = AtomicBool::new(false);
++static RT_SAVED: Mutex<Option<RtSaved>> = Mutex::new(None);
++static RT_TEST_DISABLED: AtomicBool = AtomicBool::new(false);
++static RT_NEXT_LOG_MS: AtomicU64 = AtomicU64::new(0);
++static TEAR_SAVED: Mutex<Option<u8>> = Mutex::new(None);
++static TEAR_DISABLED: AtomicBool = AtomicBool::new(false);
++static STREAM_BUDGET_SAVED: Mutex<Option<[u64; STREAM_CATEGORIES]>> = Mutex::new(None);
++static STREAM_TEST_DISABLED: AtomicBool = AtomicBool::new(false);
++static STREAM_NEXT_LOG_MS: AtomicU64 = AtomicU64::new(0);
++static VRAM_ACTIVE: AtomicBool = AtomicBool::new(false);
++static VRAM_ACTIVATE_MS: AtomicU64 = AtomicU64::new(0);
++static VRAM_TEXTURE_APPLIED: AtomicBool = AtomicBool::new(false);
++static VRAM_SETTLE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
++static VRAM_OP: Mutex<()> = Mutex::new(());
++static VRAM_LAYER_SAVED: Mutex<Option<LayerVramSaved>> = Mutex::new(None);
++static VRAM_BLOCK: Mutex<Option<BlockVram>> = Mutex::new(None);
++static VRAM_BLOCK_DISABLED: AtomicBool = AtomicBool::new(false);
++static TEXTURE_DROP_AT: AtomicUsize = AtomicUsize::new(0);
++static POP_SCALES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
++
++struct LayerVramSaved {
++    texture_drop_old: Option<u64>,
++    texture_applied: bool,
++    pop_old: Vec<(usize, u32)>,
++}
++
++struct BlockVram {
++    manager: usize,
++    original: [u32; 3],
++    lowered: [u32; 3],
++}
++
++struct RtSaved {
++    manager: usize,
++    qual: [u32; 2],
++    bits: [u8; 2],
++}
 +#[link(name = "kernel32")]
 +unsafe extern "system" {
 +    fn GetCurrentThreadId() -> u32;
 +    fn GetCurrentProcessId() -> u32;
++    fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
++    fn GetCurrentProcess() -> isize;
++    fn VirtualProtect(
++        addr: *const std::ffi::c_void,
++        size: usize,
++        new_protect: u32,
++        old_protect: *mut u32,
++    ) -> i32;
++    fn FlushInstructionCache(
++        process: *mut std::ffi::c_void,
++        base: *const std::ffi::c_void,
++        size: usize,
++    ) -> i32;
 +}
 +
 +#[link(name = "user32")]
@@ -399,46 +682,6 @@ index 0000000..1cefeeb
 +
 +fn thread_id() -> u32 {
 +    unsafe { GetCurrentThreadId() }
-+}
-+
-+#[derive(Default)]
-+#[repr(C)]
-+struct ProcessMemoryCounters {
-+    cb: u32,
-+    page_fault_count: u32,
-+    peak_working_set_size: usize,
-+    working_set_size: usize,
-+    quota_peak_paged_pool_usage: usize,
-+    quota_paged_pool_usage: usize,
-+    quota_peak_non_paged_pool_usage: usize,
-+    quota_non_paged_pool_usage: usize,
-+    pagefile_usage: usize,
-+    peak_pagefile_usage: usize,
-+}
-+
-+#[link(name = "psapi")]
-+unsafe extern "system" {
-+    fn GetProcessMemoryInfo(
-+        process: *mut core::ffi::c_void,
-+        counters: *mut ProcessMemoryCounters,
-+        cb: u32,
-+    ) -> i32;
-+}
-+
-+#[link(name = "kernel32")]
-+unsafe extern "system" {
-+    #[link_name = "GetCurrentProcess"]
-+    fn current_process() -> *mut core::ffi::c_void;
-+}
-+
-+/// Memory the game has committed, in megabytes.
-+fn commit_mb() -> usize {
-+    let mut counters = ProcessMemoryCounters {
-+        cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
-+        ..Default::default()
-+    };
-+    let ok = unsafe { GetProcessMemoryInfo(current_process(), &mut counters, counters.cb) } != 0;
-+    if ok { counters.pagefile_usage / (1024 * 1024) } else { 0 }
 +}
 +
 +/// Change time and size of a file, to see whether it holds a new picture.
@@ -492,18 +735,21 @@ index 0000000..1cefeeb
 +    }
 +}
 +
-+fn frame_dirs() -> Vec<PathBuf> {
-+    let mut dirs = Vec::new();
-+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
-+        // The PlayStation 2 folder ships as PS2VI; the old name still works.
-+        dirs.push(dir.join("PS2VI"));
-+        dirs.push(dir.join("custom-radios"));
-+    }
-+    let configured = crate::config::default_radio_dir();
-+    if !dirs.contains(&configured) {
-+        dirs.push(configured);
-+    }
-+    dirs
++fn frame_dirs() -> &'static [PathBuf] {
++    static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
++    DIRS.get_or_init(|| {
++        let mut dirs = Vec::new();
++        if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) {
++            // The PlayStation 2 folder ships as PS2VI; the old name still works.
++            dirs.push(dir.join("PS2VI"));
++            dirs.push(dir.join("custom-radios"));
++        }
++        let configured = crate::config::default_radio_dir();
++        if !dirs.contains(&configured) {
++            dirs.push(configured);
++        }
++        dirs
++    })
 +}
 +
 +fn read_frame_file(path: &PathBuf) -> Option<TvFrame> {
@@ -557,7 +803,7 @@ index 0000000..1cefeeb
 +static SHM_LAST_MOVE_MS: AtomicU64 = AtomicU64::new(0);
 +/// The last picture taken from shared memory, so a busy writer never drops the TV back to the
 +/// game's own minigame picture.
-+static LAST_FRAME: Mutex<Option<TvFrame>> = Mutex::new(None);
++static LAST_FRAME: Mutex<Option<Arc<TvFrame>>> = Mutex::new(None);
 +/// The shared memory picture counts as alive while its counter moved this recently.
 +const SHM_ALIVE_MS: u64 = 1500;
 +
@@ -623,7 +869,7 @@ index 0000000..1cefeeb
 +}
 +
 +/// The last picture taken from shared memory, when there is one.
-+fn cached_frame() -> Option<TvFrame> {
++fn cached_frame() -> Option<Arc<TvFrame>> {
 +    LAST_FRAME.try_lock().ok().and_then(|g| g.clone())
 +}
 +
@@ -652,7 +898,7 @@ index 0000000..1cefeeb
 +/// The newest picture from the arcade's shared memory. `None` when the block is not there.
 +/// When the counter did not move since the last look, the last picture is handed out again so
 +/// the TV never falls back to the game's own minigame picture while the arcade is alive.
-+fn shared_frame() -> Option<TvFrame> {
++fn shared_frame() -> Option<Arc<TvFrame>> {
 +    let view = shared_view()?;
 +    let base = view as *const u8;
 +    let read = |offset: usize| -> u32 {
@@ -701,9 +947,9 @@ index 0000000..1cefeeb
 +            SHM_SEQ.store(seq, Ordering::Release);
 +            SHM_LAST_SEQ.store(seq, Ordering::Relaxed);
 +            SHM_LAST_MOVE_MS.store(now_ms(), Ordering::Relaxed);
-+            let frame = TvFrame { width, height, pixels };
++            let frame = Arc::new(TvFrame { width, height, pixels });
 +            if let Ok(mut last) = LAST_FRAME.try_lock() {
-+                *last = Some(frame.clone());
++                *last = Some(Arc::clone(&frame));
 +            }
 +            return Some(frame);
 +        }
@@ -746,7 +992,7 @@ index 0000000..1cefeeb
 +
 +/// A frame the copier wrote less than `LIVE_FRESH_MS` ago. The emulator's shared memory comes
 +/// first; the file is the second way in.
-+fn live_frame() -> Option<(TvFrame, PathBuf)> {
++fn live_frame() -> Option<(Arc<TvFrame>, PathBuf)> {
 +    if let Some(frame) = shared_frame() {
 +        if let Some(dir) = frame_dirs().first() {
 +            // The file name stays the label, so the rest of the code sees this as the live picture.
@@ -760,7 +1006,7 @@ index 0000000..1cefeeb
 +            continue;
 +        }
 +        if let Some(frame) = read_frame_file(&path) {
-+            return Some((frame, path));
++            return Some((Arc::new(frame), path));
 +        }
 +    }
 +    None
@@ -870,6 +1116,7 @@ index 0000000..1cefeeb
 +            APP_PID.store(pid, Ordering::Release);
 +            APP_FOCUS_DONE.store(false, Ordering::Release);
 +            APP_PLACED.store(false, Ordering::Release);
++            APP_FOCUS_NEXT_MS.store(0, Ordering::Relaxed);
 +            if let Ok(mut slot) = APP.try_lock() {
 +                *slot = Some(child);
 +            }
@@ -912,7 +1159,9 @@ index 0000000..1cefeeb
 +/// True while the program from the first page runs.
 +fn app_running() -> bool {
 +    let Ok(mut slot) = APP.try_lock() else {
-+        return true;
++        // Another thread is starting, polling or stopping the program. Use the published state,
++        // never "true": a busy lock does not mean the program is running.
++        return APP_PID.load(Ordering::Acquire) != 0;
 +    };
 +    let Some(child) = slot.as_mut() else {
 +        return false;
@@ -1008,7 +1257,7 @@ index 0000000..1cefeeb
 +}
 +
 +/// Gives the focus to the program from the first page, once its window appears.
-+fn focus_app() {
++fn focus_app(now: u64) {
 +    if APP_FOCUS_DONE.load(Ordering::Acquire) {
 +        return;
 +    }
@@ -1016,9 +1265,34 @@ index 0000000..1cefeeb
 +    if pid == 0 {
 +        return;
 +    }
++    if now < APP_FOCUS_NEXT_MS.load(Ordering::Relaxed) {
++        return;
++    }
++    APP_FOCUS_NEXT_MS.store(now.saturating_add(250), Ordering::Relaxed);
 +    if focus_pid(pid) {
 +        APP_FOCUS_DONE.store(true, Ordering::Release);
 +        tracing::info!("tv app: the program is in front; the pad is its own");
++    }
++}
++
++/// Checks the program from TV-App.txt at most every 100 ms. Gives the game its window back once,
++/// when the program stops.
++fn poll_app(now: u64) {
++    if now.saturating_sub(APP_POLL_MS.load(Ordering::Relaxed)) < 100 {
++        return;
++    }
++    APP_POLL_MS.store(now, Ordering::Relaxed);
++    if app_running() {
++        if !APP_WAS_UP.swap(true, Ordering::AcqRel) {
++            tracing::info!("tv app: the program is running");
++        }
++        focus_app(now);
++    } else if APP_WAS_UP.swap(false, Ordering::AcqRel) {
++        // The program stopped: give the game its window and its pad back.
++        let game = unsafe { GetCurrentProcessId() };
++        if focus_pid(game) {
++            tracing::info!("tv app: the game has the focus again");
++        }
 +    }
 +}
 +
@@ -1121,6 +1395,7 @@ index 0000000..1cefeeb
 +    if !INSTALLED.load(Ordering::Acquire) || !is_screen_id(tiled_id) || image_creator < 0x10000 {
 +        return None;
 +    }
++    SCREEN_OPEN.store(true, Ordering::Release);
 +    let Some(tex_mgr) = sdk::read::<usize>(image_creator + 0x18).filter(|&p| p > 0x10000) else {
 +        return None;
 +    };
@@ -1164,7 +1439,6 @@ index 0000000..1cefeeb
 +        if let Some((pitch, dst)) = unsafe { plane_of(img, frame.width, frame.height) } {
 +            unsafe { copy_pixels(frame.width, frame.height, pitch, dst, &frame.pixels) };
 +        }
-+        tracing::info!("tv live: made a picture for screen {tiled_id:#x}");
 +    }
 +    if img == 0 {
 +        tracing::warn!("tv live: could not build the screen image for {tiled_id:#x}");
@@ -1192,12 +1466,14 @@ index 0000000..1cefeeb
 +            }
 +        }
 +    }
-+    tracing::info!(
-+        "tv live: served frame #{n} from {} on screen {tiled_id:#x} ({}x{})",
-+        path.display(),
-+        frame.width,
-+        frame.height
-+    );
++    if !FIRST_SERVE_LOGGED.swap(true, Ordering::Relaxed) {
++        tracing::info!(
++            "tv live: picture load works on thread {tid}; first frame from {} on screen {tiled_id:#x} ({}x{})",
++            path.display(),
++            frame.width,
++            frame.height
++        );
++    }
 +    if is_live {
 +        LAST_SERVE_MS.store(sdk::ms() as u64, Ordering::Relaxed);
 +    }
@@ -1213,16 +1489,24 @@ index 0000000..1cefeeb
 +    arg6: usize,
 +) -> usize {
 +    if this > 0x10000 && rect > 0x10000 && info > 0x10000 {
++        let call = LoadCall {
++            resource: this,
++            vtable: sdk::read::<usize>(this).unwrap_or(0),
++            arg2,
++            rect: sdk::read::<[u8; 8]>(rect).unwrap_or([0; 8]),
++            info: sdk::read::<[u8; 16]>(info).unwrap_or([0; 16]),
++            arg5,
++            arg6,
++        };
 +        if let Ok(mut pending) = PENDING.try_lock() {
-+            *pending = Some(LoadCall {
-+                resource: this,
-+                vtable: sdk::read::<usize>(this).unwrap_or(0),
-+                arg2,
-+                rect: sdk::read::<[u8; 8]>(rect).unwrap_or([0; 8]),
-+                info: sdk::read::<[u8; 16]>(info).unwrap_or([0; 16]),
-+                arg5,
-+                arg6,
-+            });
++            *pending = Some(call);
++        }
++        // A TV console screen is loading: the mod wakes up for this page only.
++        if is_screen_id(arg2 as u64) {
++            if let Ok(mut live) = LIVE.try_lock() {
++                *live = Some(call);
++            }
++            SCREEN_OPEN.store(true, Ordering::Release);
 +        }
 +    }
 +    type Orig = unsafe extern "win64" fn(usize, usize, usize, usize, usize, usize) -> usize;
@@ -1231,7 +1515,7 @@ index 0000000..1cefeeb
 +}
 +
 +/// The keyboard key from `Arcade-Key.txt` (decimal or 0x hex virtual-key code), or F7.
-+fn arcade_key() -> i32 {
++fn read_arcade_key_file() -> i32 {
 +    for dir in frame_dirs() {
 +        let Ok(text) = std::fs::read_to_string(dir.join(ARCADE_KEY_CONFIG)) else {
 +            continue;
@@ -1258,6 +1542,39 @@ index 0000000..1cefeeb
 +    DEFAULT_ARCADE_KEY
 +}
 +
++/// The keyboard key, read from disk at most every 2 seconds.
++fn arcade_key(now: u64) -> i32 {
++    let last = KEY_READ_MS.load(Ordering::Relaxed);
++    if last == 0 || now.saturating_sub(last) >= 2000 {
++        let key = read_arcade_key_file();
++        KEY_VK.store(key as u32, Ordering::Release);
++        KEY_READ_MS.store(now, Ordering::Relaxed);
++        return key;
++    }
++    let cached = KEY_VK.load(Ordering::Acquire);
++    if cached == 0 { DEFAULT_ARCADE_KEY } else { cached as i32 }
++}
++
++/// Reads the arcade and overlay markers from disk at most every 100 ms.
++fn refresh_flags(now: u64, force: bool) {
++    if !force {
++        let last = FLAGS_CHECK_MS.load(Ordering::Relaxed);
++        if last != 0 && now.saturating_sub(last) < 100 {
++            return;
++        }
++        if FLAGS_CHECK_MS
++            .compare_exchange(last, now, Ordering::AcqRel, Ordering::Relaxed)
++            .is_err()
++        {
++            return;
++        }
++    } else {
++        FLAGS_CHECK_MS.store(now, Ordering::Relaxed);
++    }
++    ARCADE_ON.store(arcade_running(), Ordering::Relaxed);
++    OVERLAY_ON.store(overlay_active(), Ordering::Relaxed);
++}
++
 +/// True while the arcade (or an emulator it started) is on the TV. The arcade refreshes the marker.
 +fn arcade_running() -> bool {
 +    for dir in frame_dirs() {
@@ -1272,20 +1589,30 @@ index 0000000..1cefeeb
 +}
 +
 +/// A keyboard key opens the same program as X on the first TV page. No controller is needed.
-+fn probe_hotkey() {
-+    let key = arcade_key();
++/// This is the only check that runs while the TV page is closed, and only the key state is read.
++fn probe_hotkey(now: u64) {
++    let last = HOTKEY_CHECK_MS.load(Ordering::Relaxed);
++    if last != 0 && now.saturating_sub(last) < 50 {
++        return;
++    }
++    HOTKEY_CHECK_MS.store(now, Ordering::Relaxed);
++    let key = arcade_key(now);
 +    let down = (unsafe { GetAsyncKeyState(key) } & 0x8000u16 as i16) != 0;
 +    if !down {
 +        ARCADE_KEY_HELD.store(false, Ordering::Relaxed);
 +        return;
 +    }
-+    if hold_pad() || app_running() || overlay_active() || arcade_running() {
++    refresh_flags(now, true);
++    if hold_pad()
++        || app_running()
++        || OVERLAY_ON.load(Ordering::Acquire)
++        || ARCADE_ON.load(Ordering::Acquire)
++    {
 +        return;
 +    }
 +    if ARCADE_KEY_HELD.swap(true, Ordering::Relaxed) {
 +        return;
 +    }
-+    let now = sdk::ms() as u64;
 +    if now.saturating_sub(ARCADE_KEY_STARTED_MS.load(Ordering::Relaxed)) < ARCADE_KEY_COOLDOWN_MS {
 +        return;
 +    }
@@ -1310,7 +1637,16 @@ index 0000000..1cefeeb
 +/// X on the first page starts the program from `TV-App.txt`; X on the other pages starts the
 +/// emulator.
 +fn probe_launch() {
-+    if hold_pad() || app_running() || arcade_running() {
++    let now = sdk::ms() as u64;
++    let last = LAUNCH_CHECK_MS.load(Ordering::Relaxed);
++    if last != 0 && now.saturating_sub(last) < 10 {
++        return;
++    }
++    LAUNCH_CHECK_MS.store(now, Ordering::Relaxed);
++    if hold_pad()
++        || APP_PID.load(Ordering::Acquire) != 0
++        || ARCADE_ON.load(Ordering::Acquire)
++    {
 +        return;
 +    }
 +    let Some(screen) = LIVE.try_lock().ok().and_then(|g| *g).map(|c| c.arg2 as u64) else {
@@ -1321,7 +1657,6 @@ index 0000000..1cefeeb
 +        LAUNCH_HELD.store(false, Ordering::Relaxed);
 +        return;
 +    }
-+    let now = sdk::ms() as u64;
 +    let first_page = screen == APP_SCREEN_ID;
 +    let cooldown = if first_page { APP_COOLDOWN_MS } else { LAUNCH_COOLDOWN_MS };
 +    if now.saturating_sub(LAUNCH_STARTED_MS.load(Ordering::Relaxed)) < cooldown {
@@ -1379,6 +1714,7 @@ index 0000000..1cefeeb
 +}
 +
 +fn drop_live(reason: &str) {
++    SCREEN_OPEN.store(false, Ordering::Release);
 +    if let Ok(mut live) = LIVE.try_lock() {
 +        if live.is_some() {
 +            *live = None;
@@ -1388,10 +1724,19 @@ index 0000000..1cefeeb
 +}
 +
 +fn screen_is_open() -> bool {
-+    match LIVE.try_lock() {
-+        Ok(g) => g.is_some(),
-+        // Busy means another thread is reading it; keep the current state.
-+        Err(_) => true,
++    SCREEN_OPEN.load(Ordering::Acquire)
++}
++
++/// Checks that the captured TV page resource is still the same live object.
++fn screen_still_open() -> bool {
++    match LIVE.try_lock().ok().and_then(|g| *g) {
++        Some(call) => {
++            call.resource >= 0x10000
++                && call.vtable >= 0x10000
++                && sdk::read::<usize>(call.resource) == Some(call.vtable)
++        }
++        // Busy or nothing captured: keep the current state.
++        None => true,
 +    }
 +}
 +
@@ -1399,8 +1744,12 @@ index 0000000..1cefeeb
 +fn arcade_active(now: u64) -> bool {
 +    let swallow = APP_SWALLOW_UNTIL.load(Ordering::Acquire) != 0
 +        && now < APP_SWALLOW_UNTIL.load(Ordering::Acquire);
-+    // APP_PID is set by start_app and cleared by app_running, so reading it needs no lock.
-+    swallow || arcade_running() || overlay_active() || APP_PID.load(Ordering::Acquire) != 0
++    // Markers are cached by refresh_flags. APP_PID is set by start_app and cleared by
++    // app_running, so reading it needs no lock.
++    swallow
++        || ARCADE_ON.load(Ordering::Acquire)
++        || OVERLAY_ON.load(Ordering::Acquire)
++        || APP_PID.load(Ordering::Acquire) != 0
 +}
 +
 +fn add_pause_token() -> bool {
@@ -1441,6 +1790,14 @@ index 0000000..1cefeeb
 +    if !INSTALLED.load(Ordering::Acquire) {
 +        return;
 +    }
++    if TEST_NO_GAME_PAUSE {
++        VRAM_SETTLE_UNTIL_MS.store(0, Ordering::Release);
++        if FROZEN.swap(false, Ordering::AcqRel) {
++            remove_pause_token();
++            tracing::info!("tv freeze: game world and audio resumed (test: pause disabled)");
++        }
++        return;
++    }
 +    let last = LAST_FREEZE_CHECK_MS.load(Ordering::Relaxed);
 +    if now.saturating_sub(last) < 100 {
 +        return;
@@ -1448,6 +1805,7 @@ index 0000000..1cefeeb
 +    let _guard = FREEZE_OP.lock().unwrap_or_else(|e| e.into_inner());
 +    LAST_FREEZE_CHECK_MS.store(now, Ordering::Relaxed);
 +    if !screen_is_open() {
++        VRAM_SETTLE_UNTIL_MS.store(0, Ordering::Release);
 +        if FROZEN.swap(false, Ordering::AcqRel) {
 +            remove_pause_token();
 +            tracing::info!("tv freeze: game world and audio resumed (TV screen closed)");
@@ -1461,7 +1819,9 @@ index 0000000..1cefeeb
 +        }
 +        return;
 +    }
-+    let want = arcade_active(now);
++    let settle_until = VRAM_SETTLE_UNTIL_MS.load(Ordering::Acquire);
++    let settling = settle_until != 0 && now < settle_until;
++    let want = arcade_active(now) && !settling;
 +    if want && !FROZEN.load(Ordering::Acquire) {
 +        if add_pause_token() {
 +            FRAME_TICK_MS.store(now, Ordering::Relaxed);
@@ -1472,6 +1832,827 @@ index 0000000..1cefeeb
 +        remove_pause_token();
 +        tracing::info!("tv freeze: game world and audio resumed");
 +    }
++}
++
++/// Base of the main process module (vodka.exe); its own RVAs are separate from the title image.
++fn main_module_base() -> usize {
++    unsafe { GetModuleHandleW(std::ptr::null()) as usize }
++}
++
++/// Finds the layer's live texture-detail and population atomics for this Vodka build. Every
++/// address is checked against a code signature; a different build disables the change safely.
++fn vram_discover_layer(base: usize) -> bool {
++    let mut found: Vec<&'static str> = Vec::new();
++    let sig = unsafe {
++        std::slice::from_raw_parts(
++            (base + RVA_TEXTURE_DROP_CASE) as *const u8,
++            TEXTURE_DROP_CASE_BYTES.len(),
++        )
++    };
++    let after = unsafe {
++        std::slice::from_raw_parts(
++            (base + RVA_TEXTURE_DROP_AFTER) as *const u8,
++            TEXTURE_DROP_AFTER_BYTES.len(),
++        )
++    };
++    if sig == TEXTURE_DROP_CASE_BYTES && after == TEXTURE_DROP_AFTER_BYTES {
++        let d = base + RVA_TEXTURE_DROP_DISP;
++        let disp = unsafe {
++            i32::from_le_bytes([
++                *(d as *const u8),
++                *((d + 1) as *const u8),
++                *((d + 2) as *const u8),
++                *((d + 3) as *const u8),
++            ])
++        };
++        let target_rva = (RVA_TEXTURE_DROP_AFTER as isize + disp as isize) as usize;
++        if target_rva > 0 && target_rva < 0x1000_0000 && target_rva & 7 == 0 {
++            TEXTURE_DROP_AT.store(base + target_rva, Ordering::Release);
++            found.push("texture detail");
++        }
++    }
++    let code = unsafe {
++        std::slice::from_raw_parts((base + POP_SCAN_RVA) as *const u8, POP_SCAN_LEN)
++    };
++    let mut matches = 0usize;
++    let mut targets: Vec<usize> = Vec::new();
++    let mut i = 0usize;
++    while i + 25 <= code.len() {
++        if code[i..].starts_with(POP_SIG_START)
++            && code[i + 11..].starts_with(POP_SIG_VMUL)
++            && code[i + 19..].starts_with(POP_SIG_END)
++        {
++            matches += 1;
++            let disp = i32::from_le_bytes([
++                code[i + 15],
++                code[i + 16],
++                code[i + 17],
++                code[i + 18],
++            ]);
++            let end = (base + POP_SCAN_RVA + i + 19) as isize;
++            let target = end + disp as isize;
++            if target > base as isize {
++                let rva = (target - base as isize) as usize;
++                if rva < 0x1000_0000 && target & 3 == 0 && !targets.contains(&(target as usize)) {
++                    targets.push(target as usize);
++                }
++            }
++        }
++        i += 1;
++    }
++    if matches == 5 && targets.len() == 3 {
++        *POP_SCALES.lock().unwrap_or_else(|e| e.into_inner()) = targets;
++        found.push("crowd and traffic");
++    }
++    if found.is_empty() {
++        tracing::warn!("tv vram: layer settings pattern not found for this build; only live draw distance is used");
++    } else {
++        tracing::info!("tv vram: live layer settings ready ({})", found.join(", "));
++    }
++    !found.is_empty()
++}
++
++/// Saves the current values and applies the non-texture layer settings first. Texture detail is
++/// applied later by `vram_apply_texture`, so it is the last setting change.
++fn vram_apply_layer(active: bool) {
++    if active {
++        let tex_at = TEXTURE_DROP_AT.load(Ordering::Acquire);
++        let pop_addrs = POP_SCALES
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .clone();
++        let mut slot = VRAM_LAYER_SAVED
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        if slot.is_some() {
++            return;
++        }
++        let mut saved = LayerVramSaved {
++            texture_drop_old: None,
++            texture_applied: false,
++            pop_old: Vec::new(),
++        };
++        if tex_at != 0 && tex_at & 7 == 0 {
++            saved.texture_drop_old =
++                Some(unsafe { (&*(tex_at as *const AtomicU64)).load(Ordering::SeqCst) });
++        }
++        for addr in pop_addrs {
++            if addr & 3 != 0 {
++                continue;
++            }
++            let old = unsafe { (&*(addr as *const AtomicU32)).load(Ordering::Acquire) };
++            let value = f32::from_bits(old);
++            if value.is_finite() && (0.0..=1.5).contains(&value) {
++                unsafe {
++                    (&*(addr as *const AtomicU32)).store(0.25f32.to_bits(), Ordering::Release)
++                };
++                saved.pop_old.push((addr, old));
++            }
++        }
++        *slot = Some(saved);
++        tracing::info!(
++            "tv vram: crowd and traffic set to 25%, draw distance on next settings check (texture detail last)"
++        );
++    } else {
++        let saved = VRAM_LAYER_SAVED
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .take();
++        let Some(saved) = saved else { return };
++        if saved.texture_applied {
++            if let Some(old) = saved.texture_drop_old {
++                let tex_at = TEXTURE_DROP_AT.load(Ordering::Acquire);
++                if tex_at != 0 && tex_at & 7 == 0 {
++                    unsafe {
++                        (&*(tex_at as *const AtomicU64)).store(old, Ordering::SeqCst);
++                    };
++                }
++            }
++        }
++        for (addr, old) in saved.pop_old {
++            if addr & 3 == 0 {
++                unsafe {
++                    (&*(addr as *const AtomicU32)).store(old, Ordering::Release);
++                };
++            }
++        }
++        tracing::info!("tv vram: original Vodka settings restored");
++    }
++}
++
++/// Applies texture quality last. The title may flush or re-request textures when this changes.
++fn vram_apply_texture() {
++    let tex_at = TEXTURE_DROP_AT.load(Ordering::Acquire);
++    let mut slot = VRAM_LAYER_SAVED
++        .lock()
++        .unwrap_or_else(|e| e.into_inner());
++    let Some(saved) = slot.as_mut() else {
++        return;
++    };
++    if saved.texture_applied {
++        return;
++    }
++    saved.texture_applied = true;
++    if saved.texture_drop_old.is_some() && tex_at != 0 && tex_at & 7 == 0 {
++        unsafe {
++            (&*(tex_at as *const AtomicU64)).store(2, Ordering::SeqCst);
++        };
++        tracing::info!("tv vram: texture detail set 2 levels down last (may trigger a flush)");
++    } else {
++        tracing::info!("tv vram: texture detail pattern unavailable; skipped");
++    }
++}
++
++/// Lowers the layer's live DLSS/FSR/XeSS render scale while the arcade is open, and restores it
++/// on exit. The layer sees the new value and asks the title for its own frame reset; the title
++/// then makes its render targets at the smaller size. Checked against the layer state first.
++fn vram_apply_render_scale(active: bool) {
++    if RENDER_SCALE_DISABLED.load(Ordering::Acquire) {
++        return;
++    }
++    let base = main_module_base();
++    if base == 0 {
++        return;
++    }
++    let up_at = base + LAYER_ASKED_UPSCALER;
++    let sc_at = base + LAYER_ASKED_SCALE;
++    let taken_at = base + LAYER_TAKEN;
++    let up = unsafe { (&*(up_at as *const AtomicU32)).load(Ordering::Relaxed) };
++    let sc = unsafe { (&*(sc_at as *const AtomicU32)).load(Ordering::Relaxed) };
++    let taken = unsafe { (&*(taken_at as *const AtomicU64)).load(Ordering::Relaxed) };
++    let valid_scale = sc == u32::MAX || {
++        let v = f32::from_bits(sc);
++        v.is_finite() && (0.05..=1.0).contains(&v)
++    };
++    if !(1..=3).contains(&up) || (taken >> 32) as u32 != up || !valid_scale {
++        RENDER_SCALE_DISABLED.store(true, Ordering::Release);
++        tracing::warn!(
++            "tv render scale: layer upscaler state not found (upscaler={} scale={:#x} taken={:#x}); render scale cut disabled",
++            up,
++            sc,
++            taken
++        );
++        return;
++    }
++    if active {
++        let mut slot = RENDER_SCALE_SAVED.lock().unwrap_or_else(|e| e.into_inner());
++        if slot.is_some() {
++            return;
++        }
++        *slot = Some(sc);
++        unsafe {
++            (&*(sc_at as *const AtomicU32)).store(ARCADE_RENDER_SCALE_BITS, Ordering::Relaxed);
++        }
++        tracing::info!(
++            "tv render scale: lowered to 1/3 of the output (was {:.3}) while the arcade is open",
++            f32::from_bits(sc)
++        );
++    } else {
++        let saved = RENDER_SCALE_SAVED
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .take();
++        let Some(old) = saved else { return };
++        if sc == ARCADE_RENDER_SCALE_BITS {
++            unsafe {
++                (&*(sc_at as *const AtomicU32)).store(old, Ordering::Relaxed);
++            }
++            tracing::info!(
++                "tv render scale: original render scale restored ({:.3})",
++                f32::from_bits(old)
++            );
++        } else {
++            tracing::info!(
++                "tv render scale: value changed by user ({:.3}); restore skipped",
++                f32::from_bits(sc)
++            );
++        }
++    }
++}
++
++/// Turns the live low-VRAM settings on while the arcade/emulator is active, and off when it
++/// exits or the TV page closes. Settings are staged: crowd/traffic and draw distance first,
++/// texture detail last.
++fn vram_tick(now: u64) {
++    if !INSTALLED.load(Ordering::Acquire) {
++        return;
++    }
++    let want = screen_is_open() && arcade_active(now);
++    if VRAM_ACTIVE.load(Ordering::Acquire) != want {
++        if let Ok(_guard) = VRAM_OP.try_lock() {
++            if VRAM_ACTIVE.load(Ordering::Acquire) != want {
++                VRAM_ACTIVE.store(want, Ordering::Release);
++                if want {
++                    VRAM_ACTIVATE_MS.store(now, Ordering::Release);
++                    VRAM_TEXTURE_APPLIED.store(false, Ordering::Release);
++                    vram_apply_layer(true);
++                    vram_apply_render_scale(true);
++                } else {
++                    vram_apply_layer(false);
++                    vram_apply_render_scale(false);
++                    VRAM_ACTIVATE_MS.store(0, Ordering::Relaxed);
++                    VRAM_TEXTURE_APPLIED.store(false, Ordering::Release);
++                    VRAM_SETTLE_UNTIL_MS.store(0, Ordering::Release);
++                }
++            }
++        }
++    }
++    if VRAM_ACTIVE.load(Ordering::Acquire)
++        && !VRAM_TEXTURE_APPLIED.load(Ordering::Acquire)
++        && now
++            >= VRAM_ACTIVATE_MS
++                .load(Ordering::Acquire)
++                .saturating_add(VRAM_PRE_TEXTURE_MS)
++    {
++        if let Ok(_guard) = VRAM_OP.try_lock() {
++            if VRAM_ACTIVE.load(Ordering::Acquire)
++                && !VRAM_TEXTURE_APPLIED.load(Ordering::Acquire)
++                && now
++                    >= VRAM_ACTIVATE_MS
++                        .load(Ordering::Acquire)
++                        .saturating_add(VRAM_PRE_TEXTURE_MS)
++            {
++                vram_apply_texture();
++                VRAM_TEXTURE_APPLIED.store(true, Ordering::Release);
++            }
++        }
++    }
++    if want {
++        if TEST_NO_GAME_PAUSE {
++            VRAM_SETTLE_UNTIL_MS.store(0, Ordering::Release);
++        } else {
++            let until = now.saturating_add(VRAM_SETTLE_MS);
++            if VRAM_SETTLE_UNTIL_MS
++                .compare_exchange(0, until, Ordering::AcqRel, Ordering::Acquire)
++                .is_ok()
++            {
++                tracing::info!(
++                    "tv vram: game stays unpaused for {} s so the lower settings take effect before pause",
++                    VRAM_SETTLE_MS / 1000
++                );
++            }
++        }
++    } else {
++        VRAM_SETTLE_UNTIL_MS.store(0, Ordering::Release);
++    }
++}
++
++/// Called from the title's settings-manager condition check on the game thread. Lowers the live
++/// draw-distance fields while active, re-applies them after layer updates, and restores them.
++fn vram_block_tick(manager: usize) {
++    if VRAM_BLOCK_DISABLED.load(Ordering::Relaxed) || manager < 0x10000 {
++        return;
++    }
++    let active = VRAM_ACTIVE.load(Ordering::Acquire);
++    let Ok(mut slot) = VRAM_BLOCK.try_lock() else {
++        return;
++    };
++    if active {
++        if slot.is_none() {
++            let block = manager + SETTINGS_CURRENT_AT;
++            if block & 3 != 0 {
++                return;
++            }
++            let mut original = [0u32; 3];
++            let mut values = [0f32; 3];
++            for (i, off) in DRAW_DISTANCE_FIELDS.iter().enumerate() {
++                let bits = unsafe {
++                    (&*(block.wrapping_add(*off) as *const AtomicU32)).load(Ordering::Relaxed)
++                };
++                original[i] = bits;
++                values[i] = f32::from_bits(bits);
++            }
++            if !values
++                .iter()
++                .all(|v| v.is_finite() && *v >= 0.0 && *v <= 8.0)
++            {
++                VRAM_BLOCK_DISABLED.store(true, Ordering::Release);
++                tracing::warn!(
++                    "tv vram: draw-distance fields do not match this build; live draw-distance cut disabled"
++                );
++                return;
++            }
++            let lowered = [
++                if values[0] > 0.0 {
++                    (values[0] * 0.5).clamp(0.10, 4.0)
++                } else {
++                    values[0]
++                },
++                if values[1] > 0.0 {
++                    (values[1] * 0.5).clamp(0.15, 4.0)
++                } else {
++                    values[1]
++                },
++                if values[2] > 0.0 {
++                    (values[2] * 2.0).min(4.0)
++                } else {
++                    values[2]
++                },
++            ];
++            *slot = Some(BlockVram {
++                manager,
++                original,
++                lowered: [
++                    lowered[0].to_bits(),
++                    lowered[1].to_bits(),
++                    lowered[2].to_bits(),
++                ],
++            });
++            tracing::info!("tv vram: draw distance reduced while arcade is open");
++        }
++        if let Some(b) = slot.as_ref() {
++            let block = b.manager + SETTINGS_CURRENT_AT;
++            if block & 3 == 0 {
++                for (i, off) in DRAW_DISTANCE_FIELDS.iter().enumerate() {
++                    unsafe {
++                        (&*(block.wrapping_add(*off) as *const AtomicU32))
++                            .store(b.lowered[i], Ordering::Relaxed);
++                    }
++                }
++            }
++        }
++    } else if let Some(b) = slot.take() {
++        let block = b.manager + SETTINGS_CURRENT_AT;
++        if block & 3 == 0 {
++            for (i, off) in DRAW_DISTANCE_FIELDS.iter().enumerate() {
++                unsafe {
++                    (&*(block.wrapping_add(*off) as *const AtomicU32))
++                        .store(b.original[i], Ordering::Relaxed);
++                }
++            }
++        }
++        tracing::info!("tv vram: original draw distance restored");
++    }
++}
++
++/// TEST: turns the layer's swap chain VSync on while the arcade is open, so the paused game's
++/// picture does not tear on the screen, and puts it back on exit. The main game keeps its own
++/// frame rate because the flag is only on while the arcade shows.
++fn tear_test_tick() {
++    if TEAR_DISABLED.load(Ordering::Relaxed) || !INSTALLED.load(Ordering::Acquire) {
++        return;
++    }
++    let base = main_module_base();
++    if base == 0 {
++        return;
++    }
++    let active = VRAM_ACTIVE.load(Ordering::Acquire);
++    let Ok(mut slot) = TEAR_SAVED.try_lock() else {
++        return;
++    };
++    let at = base + LAYER_VSYNC_VALUE;
++    if active {
++        if slot.is_none() {
++            let sig = unsafe {
++                std::slice::from_raw_parts(
++                    (base + RVA_LAYER_PRESENT_PARAMS) as *const u8,
++                    ENTRY_LAYER_PRESENT_PARAMS.len(),
++                )
++            };
++            if sig != ENTRY_LAYER_PRESENT_PARAMS {
++                TEAR_DISABLED.store(true, Ordering::Release);
++                tracing::warn!(
++                    "tv tear test: layer present function does not match this build; tear test disabled"
++                );
++                return;
++            }
++            let old = unsafe { std::ptr::read_volatile(at as *const u8) };
++            if old > 1 {
++                TEAR_DISABLED.store(true, Ordering::Release);
++                tracing::warn!(
++                    "tv tear test: layer VSync flag not found (value {}); tear test disabled",
++                    old
++                );
++                return;
++            }
++            if old == 1 {
++                TEAR_DISABLED.store(true, Ordering::Release);
++                tracing::info!("tv tear test: layer VSync is already on; nothing to change");
++                return;
++            }
++            unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
++            *slot = Some(old);
++            tracing::info!("tv tear test: layer VSync turned on while the arcade is open");
++        } else {
++            unsafe { std::ptr::write_volatile(at as *mut u8, 1) };
++        }
++    } else if let Some(old) = slot.take() {
++        unsafe { std::ptr::write_volatile(at as *mut u8, old) };
++        tracing::info!("tv tear test: layer VSync restored (off)");
++    }
++}
++
++/// TEST: lowers the title's live ray-traced shadow fields in its current settings block while
++/// the arcade is open, re-applies them every check, logs the block values each second, and
++/// restores the original values on exit.
++fn rt_block_tick(manager: usize) {
++    if RT_TEST_DISABLED.load(Ordering::Relaxed) || manager < 0x10000 {
++        return;
++    }
++    let active = VRAM_ACTIVE.load(Ordering::Acquire);
++    let Ok(mut slot) = RT_SAVED.try_lock() else {
++        return;
++    };
++    let block = manager + SETTINGS_CURRENT_AT;
++    if block & 3 != 0 {
++        return;
++    }
++    let read_qual = |block: usize, i: usize| -> u32 {
++        unsafe {
++            (&*(block.wrapping_add(RT_QUALITY_FIELDS[i]) as *const AtomicU32))
++                .load(Ordering::Relaxed)
++        }
++    };
++    let read_bit = |block: usize, i: usize| -> u8 {
++        unsafe { std::ptr::read_volatile(block.wrapping_add(RT_BOOL_FIELDS[i]) as *const u8) }
++    };
++    if active {
++        if slot.is_none() {
++            let qual = [read_qual(block, 0), read_qual(block, 1)];
++            let bits = [read_bit(block, 0), read_bit(block, 1)];
++            if !qual.iter().all(|&q| q <= 5) || !bits.iter().all(|&b| b <= 1) {
++                RT_TEST_DISABLED.store(true, Ordering::Release);
++                tracing::warn!(
++                    "tv rt test: ray-traced shadow fields do not match this build (sun={} local={} distant={} moving={}); rt test disabled",
++                    qual[0],
++                    qual[1],
++                    bits[0],
++                    bits[1]
++                );
++                return;
++            }
++            tracing::info!(
++                "tv rt test: ray-traced shadows lowered while arcade is open (was sun={} local={} distant={} moving={})",
++                qual[0],
++                qual[1],
++                bits[0],
++                bits[1]
++            );
++            RT_NEXT_LOG_MS.store(sdk::ms() as u64, Ordering::Relaxed);
++            *slot = Some(RtSaved {
++                manager,
++                qual,
++                bits,
++            });
++        }
++        if let Some(s) = slot.as_ref() {
++            let block = s.manager + SETTINGS_CURRENT_AT;
++            if block & 3 == 0 {
++                for off in RT_QUALITY_FIELDS {
++                    unsafe {
++                        (&*(block.wrapping_add(off) as *const AtomicU32)).store(0, Ordering::Relaxed);
++                    }
++                }
++                for off in RT_BOOL_FIELDS {
++                    unsafe {
++                        std::ptr::write_volatile(block.wrapping_add(off) as *mut u8, 0);
++                    }
++                }
++            }
++            let now = sdk::ms() as u64;
++            if now >= RT_NEXT_LOG_MS.load(Ordering::Relaxed) {
++                RT_NEXT_LOG_MS.store(now.saturating_add(1000), Ordering::Relaxed);
++                if block & 3 == 0 {
++                    tracing::info!(
++                        "tv rt test: block now sun={} local={} distant={} moving={} (set to 0, 0, 0, 0)",
++                        read_qual(block, 0),
++                        read_qual(block, 1),
++                        read_bit(block, 0),
++                        read_bit(block, 1)
++                    );
++                }
++            }
++        }
++    } else if let Some(s) = slot.take() {
++        let block = s.manager + SETTINGS_CURRENT_AT;
++        if block & 3 == 0 {
++            for (i, off) in RT_QUALITY_FIELDS.iter().enumerate() {
++                unsafe {
++                    (&*(block.wrapping_add(*off) as *const AtomicU32))
++                        .store(s.qual[i], Ordering::Relaxed);
++                }
++            }
++            for (i, off) in RT_BOOL_FIELDS.iter().enumerate() {
++                unsafe {
++                    std::ptr::write_volatile(block.wrapping_add(*off) as *mut u8, s.bits[i]);
++                }
++            }
++        }
++        tracing::info!(
++            "tv rt test: ray-traced shadow fields restored (sun={} local={} distant={} moving={})",
++            s.qual[0],
++            s.qual[1],
++            s.bits[0],
++            s.bits[1]
++        );
++        RT_NEXT_LOG_MS.store(0, Ordering::Relaxed);
++    }
++}
++
++/// Gives the settings manager a copy of its current block with one field changed, like the
++/// layer's own live settings change: the manager's set queues it and its update applies it.
++unsafe fn manager_set_field(manager: usize, block: usize, offset: usize, value: u32) -> bool {
++    let title_base = BASE.load(Ordering::Acquire);
++    let vtable = match sdk::read::<usize>(manager) {
++        Some(v) if v >= 0x10000 => v,
++        _ => return false,
++    };
++    let set_ptr = match sdk::read::<usize>(vtable + MANAGER_SET_SLOT) {
++        Some(p) if p >= title_base.saturating_add(0x1000)
++            && p < title_base.saturating_add(0x2000_0000) => p,
++        _ => return false,
++    };
++    let mut copy = vec![0u128; SETTINGS_BLOCK_SIZE.div_ceil(16)];
++    let dst = copy.as_mut_ptr() as *mut u8;
++    unsafe {
++        std::ptr::copy_nonoverlapping(block as *const u8, dst, SETTINGS_BLOCK_SIZE);
++        *(dst.add(offset) as *mut u32) = value;
++    }
++    let set: extern "system" fn(usize, usize) -> u8 = unsafe { std::mem::transmute(set_ptr) };
++    set(manager, dst as usize) & 1 != 0
++}
++
++/// Caps the game frame rate while the arcade is open, and restores the original value when
++/// it closes. Set at once (the game is still unpaused during the settle time), because the
++/// title's settings update does not run while the game is paused.
++/// Runs on the game thread from the settings-manager check.
++fn frame_cap_tick(manager: usize) {
++    if FRAME_CAP_DISABLED.load(Ordering::Relaxed) || manager < 0x10000 {
++        return;
++    }
++    let want = VRAM_ACTIVE.load(Ordering::Acquire);
++    let block = manager + SETTINGS_CURRENT_AT;
++    if block & 3 != 0 {
++        return;
++    }
++    let Ok(mut slot) = FRAME_CAP_SAVED.try_lock() else {
++        return;
++    };
++    let busy = unsafe {
++        std::ptr::read_volatile((manager + MANAGER_PENDING_FLAG_AT) as *const u8) != 0
++            || std::ptr::read_volatile((manager + MANAGER_RESTART_FLAG_AT) as *const u8) != 0
++    };
++    if want && slot.is_none() {
++        if busy {
++            return;
++        }
++        let cur = unsafe {
++            (&*((block + FRAME_RATE_FIELD) as *const AtomicU32)).load(Ordering::Relaxed)
++        };
++        if !(1..=240).contains(&cur) {
++            FRAME_CAP_DISABLED.store(true, Ordering::Release);
++            tracing::warn!(
++                "tv frame cap: frame_rate field does not match this build (value {}); frame cap disabled",
++                cur
++            );
++            return;
++        }
++        if cur == PAUSED_FRAME_CAP {
++            FRAME_CAP_DISABLED.store(true, Ordering::Release);
++            tracing::info!(
++                "tv frame cap: game is already at {} fps; nothing to change",
++                cur
++            );
++            return;
++        }
++        if !unsafe { manager_set_field(manager, block, FRAME_RATE_FIELD, PAUSED_FRAME_CAP) } {
++            return;
++        }
++        *slot = Some(cur);
++        tracing::info!(
++            "tv frame cap: asked the game for {} fps while the arcade is open (was {})",
++            PAUSED_FRAME_CAP,
++            cur
++        );
++    } else if !want {
++        let Some(old) = slot.take() else { return };
++        if busy {
++            *slot = Some(old);
++            return;
++        }
++        let cur = unsafe {
++            (&*((block + FRAME_RATE_FIELD) as *const AtomicU32)).load(Ordering::Relaxed)
++        };
++        if cur == PAUSED_FRAME_CAP {
++            if unsafe { manager_set_field(manager, block, FRAME_RATE_FIELD, old) } {
++                tracing::info!("tv frame cap: original frame rate restored ({} fps)", old);
++            } else {
++                *slot = Some(old);
++            }
++        } else if cur == old {
++            let _ = unsafe { manager_set_field(manager, block, FRAME_RATE_FIELD, old) };
++            tracing::info!(
++                "tv frame cap: game frame rate stayed at the original {} fps; nothing to restore",
++                old
++            );
++        } else {
++            tracing::info!(
++                "tv frame cap: value changed by user ({} fps); restore skipped",
++                cur
++            );
++        }
++    }
++}
++
++fn stream_pool_mb() -> (u64, u64) {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 {
++        return (0, 0);
++    }
++    let used = sdk::read::<u64>(base.wrapping_add(TEX_POOL_USED)).unwrap_or(0) / (1024 * 1024);
++    let budget = sdk::read::<u64>(base.wrapping_add(TEX_POOL_BUDGET)).unwrap_or(0) / (1024 * 1024);
++    (used, budget)
++}
++
++/// TEST: lowers the title's ten stream category budgets to half while the arcade is open,
++/// so the title thins its own lowest-priority streamed textures, and restores them on exit.
++fn stream_budget_test() {
++    if STREAM_TEST_DISABLED.load(Ordering::Relaxed) {
++        return;
++    }
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 {
++        return;
++    }
++    let at = base.wrapping_add(STREAM_CATEGORY_BUDGETS);
++    let active = VRAM_ACTIVE.load(Ordering::Acquire);
++    let Ok(mut slot) = STREAM_BUDGET_SAVED.try_lock() else {
++        return;
++    };
++    if active {
++        if slot.is_none() {
++            let mut saved = [0u64; STREAM_CATEGORIES];
++            for (i, s) in saved.iter_mut().enumerate() {
++                *s = unsafe { ((at + i * 8) as *const u64).read_volatile() };
++            }
++            let mut sum = 0u64;
++            let bad = saved.iter().any(|&v| {
++                sum = sum.saturating_add(v);
++                v > (8u64 << 30) || v % 0x10000 != 0
++            });
++            if bad || sum == 0 {
++                STREAM_TEST_DISABLED.store(true, Ordering::Release);
++                tracing::warn!(
++                    "tv stream test: category budgets do not match this build; stream test disabled"
++                );
++                return;
++            }
++            let mut scaled = [0u64; STREAM_CATEGORIES];
++            let mut new_sum = 0u64;
++            for (i, &old) in saved.iter().enumerate() {
++                let half = ((old / 2) & !0xFFFFu64).max(if old == 0 { 0 } else { 0x10000 });
++                scaled[i] = half.min(old);
++                new_sum = new_sum.saturating_add(scaled[i]);
++            }
++            for (i, &v) in scaled.iter().enumerate() {
++                unsafe {
++                    ((at + i * 8) as *mut u64).write_volatile(v);
++                }
++            }
++            let (used, budget) = stream_pool_mb();
++            tracing::info!(
++                "tv stream test: category budgets lowered ({} MB to {} MB); pool {} of {} MB",
++                sum >> 20,
++                new_sum >> 20,
++                used,
++                budget
++            );
++            STREAM_NEXT_LOG_MS.store(sdk::ms() as u64, Ordering::Relaxed);
++            *slot = Some(saved);
++        }
++        let now = sdk::ms() as u64;
++        if now >= STREAM_NEXT_LOG_MS.load(Ordering::Relaxed) {
++            STREAM_NEXT_LOG_MS.store(now.saturating_add(1000), Ordering::Relaxed);
++            let (used, budget) = stream_pool_mb();
++            let mut cur = 0u64;
++            for i in 0..STREAM_CATEGORIES {
++                cur = cur.saturating_add(unsafe {
++                    ((at + i * 8) as *const u64).read_volatile()
++                });
++            }
++            tracing::info!(
++                "tv stream test: pool {} of {} MB, category budgets {} MB",
++                used,
++                budget,
++                cur >> 20
++            );
++        }
++    } else if let Some(saved) = slot.take() {
++        for (i, &v) in saved.iter().enumerate() {
++            unsafe {
++                ((at + i * 8) as *mut u64).write_volatile(v);
++            }
++        }
++        let (used, budget) = stream_pool_mb();
++        let sum: u64 = saved.iter().sum();
++        tracing::info!(
++            "tv stream test: category budgets restored ({} MB); pool {} of {} MB",
++            sum >> 20,
++            used,
++            budget
++        );
++        STREAM_NEXT_LOG_MS.store(0, Ordering::Relaxed);
++    }
++}
++
++extern "system" fn hook_settings_needs_update(manager: usize) -> u8 {
++    let orig = ORIG_SETTINGS_NEEDS_UPDATE.load(Ordering::Acquire);
++    let result = if orig != 0 {
++        let orig: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(orig) };
++        orig(manager)
++    } else {
++        0
++    };
++    vram_block_tick(manager);
++    rt_block_tick(manager);
++    stream_budget_test();
++    result
++}
++
++fn chain_settings_needs_update(target: usize, hook: usize) -> Result<bool, String> {
++    let expected = ENTRY_SETTINGS_NEEDS_UPDATE;
++    let pristine = unsafe { std::slice::from_raw_parts(target as *const u8, expected.len()) == expected };
++    if pristine {
++        unsafe {
++            sdk::detour(target, expected, &[], hook, &ORIG_SETTINGS_NEEDS_UPDATE)?;
++        }
++        return Ok(false);
++    }
++    const ABS_JMP: &[u8; 6] = &[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00];
++    let first = unsafe { std::ptr::read_volatile(target as *const u8) };
++    let jmp_site = if unsafe { std::slice::from_raw_parts(target as *const u8, 6) == &ABS_JMP[..] } {
++        target
++    } else if first == 0xE9 {
++        let rel = unsafe { std::ptr::read_unaligned((target + 1) as *const i32) };
++        let relay = (target + 5).wrapping_add_signed(rel as isize);
++        if unsafe { std::slice::from_raw_parts(relay as *const u8, 6) != &ABS_JMP[..] } {
++            return Err(format!("detour relay at {relay:#x} is not FF 25"));
++        }
++        relay
++    } else {
++        return Err("settings manager prologue is neither original bytes, E9 relay, nor FF 25".into());
++    };
++    let slot = jmp_site + 6;
++    let prev = unsafe { std::ptr::read_volatile(slot as *const usize) };
++    if prev < 0x10000 {
++        return Err(format!("previous settings manager hook {prev:#x} is invalid"));
++    }
++    ORIG_SETTINGS_NEEDS_UPDATE.store(prev, Ordering::Release);
++    let mut old_protect = 0u32;
++    if unsafe { VirtualProtect(slot as *const _, 8, 0x40, &mut old_protect) } == 0 {
++        return Err(format!("VirtualProtect failed at {slot:#x}"));
++    }
++    unsafe {
++        std::ptr::write_volatile(slot as *mut usize, hook);
++        let _ = FlushInstructionCache(
++            GetCurrentProcess() as *mut std::ffi::c_void,
++            jmp_site as *const _,
++            14,
++        );
++        let mut ignored = 0u32;
++        let _ = VirtualProtect(slot as *const _, 8, old_protect, &mut ignored);
++    }
++    Ok(true)
 +}
 +
 +fn spawn_freeze_watchdog() {
@@ -1538,17 +2719,10 @@ index 0000000..1cefeeb
 +        return;
 +    }
 +    LAST_RELOAD_MS.store(now, Ordering::Relaxed);
-+    let n = RELOADS.fetch_add(1, Ordering::Relaxed) + 1;
-+    if n > MAX_RELOADS {
-+        RELOADING.store(false, Ordering::Release);
-+        drop_live("test limit reached");
-+        return;
-+    }
 +
-+    tracing::info!(
-+        "tv live: reload #{n} start on thread {tid}, game memory {} MB",
-+        commit_mb()
-+    );
++    if !FIRST_RELOAD_LOGGED.swap(true, Ordering::Relaxed) {
++        tracing::info!("tv live: picture refresh works (thread {tid})");
++    }
 +    let mut rect = call.rect;
 +    let mut info = call.info;
 +    type Orig = unsafe extern "win64" fn(usize, usize, usize, usize, usize, usize) -> usize;
@@ -1564,14 +2738,19 @@ index 0000000..1cefeeb
 +        );
 +    }
 +    RELOADING.store(false, Ordering::Release);
-+    tracing::info!("tv live: reload #{n} done");
 +}
 +
 +/// Runs every rendered frame from `camManager::PropagateFrame`, even while the game is paused.
++/// While the TV page is closed this only checks two flags and calls the game's own code.
 +extern "C" fn hook_propagate_frame(frame: usize) {
-+    if INSTALLED.load(Ordering::Acquire) {
++    if INSTALLED.load(Ordering::Acquire)
++        && (SCREEN_OPEN.load(Ordering::Acquire) || FROZEN.load(Ordering::Acquire))
++    {
 +        let now = sdk::ms() as u64;
 +        FRAME_TICK_MS.store(now, Ordering::Relaxed);
++        refresh_flags(now, false);
++        poll_app(now);
++        vram_tick(now);
 +        freeze_tick(now);
 +        if FROZEN.load(Ordering::Acquire) {
 +            refresh_picture();
@@ -1584,30 +2763,61 @@ index 0000000..1cefeeb
 +    }
 +}
 +
-+/// Called from the script tick: reloads the screen picture so the newest frame file shows.
++/// Releases the tick lock even if the tick body panics.
++struct TickGuard;
++impl Drop for TickGuard {
++    fn drop(&mut self) {
++        TICK_BUSY.store(false, Ordering::Release);
++    }
++}
++
++/// Called from the script tick. Does nothing while the TV page is closed and no arcade or
++/// emulator is running, except one cheap keyboard key check every 50 ms.
 +pub fn tick() {
 +    if !INSTALLED.load(Ordering::Acquire) {
 +        return;
 +    }
++    let now = sdk::ms() as u64;
++    probe_hotkey(now);
++
++    let active = SCREEN_OPEN.load(Ordering::Acquire)
++        || APP_PID.load(Ordering::Acquire) != 0
++        || FROZEN.load(Ordering::Acquire)
++        || crate::pad::is_held();
++    if !active {
++        return;
++    }
++    // The script tick runs on several worker threads. Only one thread does the work.
++    if TICK_BUSY
++        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
++        .is_err()
++    {
++        return;
++    }
++    let _guard = TickGuard;
++
++    // The TV page closes when the game releases its UI resource.
++    if SCREEN_OPEN.load(Ordering::Acquire) && !screen_still_open() {
++        drop_live("screen closed");
++    }
++
++    let now = sdk::ms() as u64;
++    refresh_flags(now, false);
++    poll_app(now);
++    vram_tick(now);
++    let swallow = APP_SWALLOW_UNTIL.load(Ordering::Acquire) != 0
++        && now < APP_SWALLOW_UNTIL.load(Ordering::Acquire);
++    let app_up = APP_PID.load(Ordering::Acquire) != 0;
 +    // While live frames arrive, while the emulator runs in its own window, or while the program
 +    // from the first page runs, the game's controller is held still, so the other program gets it.
-+    let app_up = app_running();
-+    let swallow = APP_SWALLOW_UNTIL.load(Ordering::Acquire) != 0
-+        && (sdk::ms() as u64) < APP_SWALLOW_UNTIL.load(Ordering::Acquire);
-+    if app_up {
-+        APP_WAS_UP.store(true, Ordering::Release);
-+        focus_app();
-+    } else if APP_WAS_UP.swap(false, Ordering::AcqRel) {
-+        // The program stopped: give the game its window and its pad back.
-+        let game = unsafe { GetCurrentProcessId() };
-+        if focus_pid(game) {
-+            tracing::info!("tv app: the game has the focus again");
-+        }
-+    }
-+    crate::pad::set_held(hold_pad() || arcade_running() || overlay_active() || app_up || swallow);
-+    let now = sdk::ms() as u64;
++    crate::pad::set_held(
++        hold_pad()
++            || ARCADE_ON.load(Ordering::Acquire)
++            || OVERLAY_ON.load(Ordering::Acquire)
++            || app_up
++            || swallow,
++    );
 +    freeze_tick(now);
-+    probe_hotkey();
 +    probe_launch();
 +    if !TICK_SEEN.swap(true, Ordering::Relaxed) {
 +        tracing::info!("tv live: script tick is running");
@@ -1664,11 +2874,33 @@ index 0000000..1cefeeb
 +    if propagate_ok {
 +        FREEZE_READY.store(true, Ordering::Release);
 +        spawn_freeze_watchdog();
-+        tracing::info!("tv freeze: camera hook placed; game pause is ready");
++        if TEST_NO_GAME_PAUSE {
++            tracing::info!("tv freeze: camera hook placed; TEST mode, game pause disabled");
++        } else {
++            tracing::info!("tv freeze: camera hook placed; game pause is ready");
++        }
 +    } else {
 +        tracing::warn!(
 +            "tv freeze: pause API bytes differ or camera hook failed (pause_ok={pause_ok}, propagate_ok={propagate_ok}); game pause disabled"
 +        );
++    }
++    let main_base = main_module_base();
++    if main_base == 0 {
++        tracing::warn!("tv vram: main module base not found; live layer settings disabled");
++    } else {
++        vram_discover_layer(main_base);
++    }
++    // The layer already detours this function with larp-loader's relay; chain ahead of it.
++    match chain_settings_needs_update(
++        base + RVA_SETTINGS_NEEDS_UPDATE,
++        hook_settings_needs_update as *const () as usize,
++    ) {
++        Ok(chained) => tracing::info!(
++            "tv vram: settings manager hook placed (chained={chained}); live draw distance is ready"
++        ),
++        Err(e) => tracing::warn!(
++            "tv vram: settings manager hook failed ({e}); live draw distance cut disabled"
++        ),
 +    }
 +    INSTALLED.store(true, Ordering::Release);
 +    tracing::info!(

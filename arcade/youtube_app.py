@@ -8,7 +8,8 @@ Audio goes to the Windows audio device through waveOut.
 Controls:
   Controller: D-pad / left stick move, A select/type/play, B back, X pause/play,
   Y search, LB/RB skip 15 s, hold LT/RT to rewind/fast forward, Menu (Start)
-  starts a search / acts as Enter, Up/Down or right stick up/down volume.
+  starts a search / acts as Enter, Up/Down or right stick up/down volume,
+  View (the two overlapping squares button) switches true fullscreen on/off.
   Keyboard and mouse: type to search, arrows/Enter/Esc/Space, click results
   and player controls. The mouse is read with raw input and drawn as a white
   pointer on the TV picture, so it works on every page in both controller and
@@ -18,7 +19,8 @@ Controls:
   selected with the controller (left/right from the keyboard edges, or up from
   the first/last preview) or clicked with the mouse; A or a click plays that
   video. Hold LT+Down (1 s) or LB+RB+L3+R3 (2 s), or press the Arcade key, to
-  close ViceTube and return to the game.
+  close ViceTube and return to the game. F11 toggles true fullscreen on the
+  player's monitor, like the emulators.
 """
 import ctypes
 import json
@@ -69,9 +71,29 @@ PREVIEW_GAP = 32
 PREVIEW_COUNT = 6
 # YouTube search results for "GTA 6", uploaded today (filter sp=EgIIAg==).
 PREVIEW_SEARCH_URL = "https://www.youtube.com/results?search_query=GTA+6&sp=EgIIAg%3D%3D"
+# "Vodka" bubble and Vodka GTA 6 previews: today and this week filters.
+VODKA_QUERY = "Vodka GTA 6"
+VODKA_DAY_URL = "https://www.youtube.com/results?search_query=Vodka+GTA+6&sp=EgIIAg%3D%3D"
+VODKA_WEEK_URL = "https://www.youtube.com/results?search_query=Vodka+GTA+6&sp=EgIIAw%3D%3D"
+VODKA_DAY_RESULTS = 6
+PREVIEW_CACHE_VERSION = 2
+# Fixed left preview card: https://www.youtube.com/watch?v=JcNo9seBYdc
+FIXED_LEFT_PREVIEW = {
+    "id": "JcNo9seBYdc",
+    "title": "VODKA 8.0 CHANGED EVERYTHING! MASSIVE FPS BOOST! RTX 5060 | GTA VI",
+    "channel": "Alltar",
+    "duration": 71,
+}
+# Used for the far-right preview only if today's Vodka GTA 6 lookup fails.
+VODKA_FALLBACK_PREVIEW = {
+    "id": "fj91o8QzO1Q",
+    "title": "VODKA Finally Made Room for GTA 6 on 8 GB Cards",
+    "channel": "Undocumented Behavior",
+    "duration": 634,
+}
 PREVIEWS_FILE = os.path.join(CACHE_DIR, "previews.json")
-KEYWORDS = ["Gaming", "GTA 6", "Sports", "Music", "Sexy Girls", "Podcasts",
-            "Random Shit", "Funny Videos", "Things Blowing Up"]
+KEYWORDS = ["Vodka", "Gaming", "GTA 6", "Sports", "Music", "Sexy Girls",
+            "Podcasts", "Funny Videos", "Things Blowing Up"]
 KEYWORD_FONT = 26
 KEYWORD_H = 42
 KEYWORD_GAP = 14
@@ -134,7 +156,7 @@ DEFAULT_VOLUME = 80
 
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
-# Pick a stream that this PC can decode at 30 frames per second without falling behind.
+# Pick a stream that this PC can decode smoothly at up to 60 frames per second.
 # 1440p AV1 and 30 fps VP9 decode fast enough; 60 fps 1440p VP9 is too slow and causes
 # stutter, so in that case use the 1080p stream instead.
 FORMAT_SELECTOR = ("bv*[height>=1300][height<=1440][vcodec^=av01]+ba/"
@@ -152,6 +174,8 @@ UP, DOWN, LEFT, RIGHT = 0x0001, 0x0002, 0x0004, 0x0008
 START_BTN, BACK_BTN = 0x0010, 0x0020
 L3, R3, LB, RB = 0x0040, 0x0080, 0x0100, 0x0200
 A_BTN, B_BTN, X_BTN, Y_BTN = 0x1000, 0x2000, 0x4000, 0x8000
+FULLSCREEN_KEY = "F11"
+FULLSCREEN_BTN = BACK_BTN  # View button (two overlapping squares)
 LEAVE_COMBO = LB | RB | L3 | R3
 BACK_HOLD_MS = 1000
 COMBO_HOLD_MS = 2000
@@ -388,6 +412,16 @@ def pill(draw, x, y, label, size=25, tri=None):
     else:
         draw.text((cx, y - 1), label, font=f, fill=(20, 20, 30, 255), anchor="mm")
     return x + w
+
+
+def fullscreen_hints():
+    """Hint bar pieces for the keyboard and controller fullscreen toggles."""
+    return [
+        ("gap", None, None),
+        ("pill", FULLSCREEN_KEY, None), ("text", "Fullscreen", None),
+        ("gap", None, None),
+        ("pill", "View", None), ("text", "Fullscreen", None),
+    ]
 
 
 def hint_bar(draw, y, segments):
@@ -971,21 +1005,22 @@ def search_youtube(ytdlp, query, count=MAX_RESULTS, log=None):
     return results
 
 
-def fetch_daily_previews(ytdlp, count=PREVIEW_COUNT, log=None):
-    """Top "GTA 6" videos uploaded today: YouTube's Today filter, ranked by views."""
-    data = _run_ytdlp_json(ytdlp, ["--flat-playlist", "-J", PREVIEW_SEARCH_URL], timeout=60)
+def fetch_popular_videos(ytdlp, search_url, count, log=None, label="popular videos",
+                         min_duration=60.0):
+    """Fetch a YouTube search URL with a time filter and rank videos by views."""
+    data = _run_ytdlp_json(ytdlp, ["--flat-playlist", "-J", search_url], timeout=60)
     entries = [e for e in (data.get("entries") or []) if isinstance(e, dict)]
 
-    def pick(min_duration):
+    def pick(min_dur, skip=()):
         out = []
-        seen = set()
+        seen = set(skip)
         for e in entries:
             vid = str(e.get("id") or "").strip()
             if not vid or vid.startswith("http") or vid in seen:
                 continue
             dur = float(e.get("duration") or 0)
             live = str(e.get("live_status") or "")
-            if dur < min_duration or dur > 4 * 3600:
+            if dur < min_dur or dur > 4 * 3600:
                 continue
             if live in ("is_live", "is_upcoming", "post_live"):
                 continue
@@ -1000,25 +1035,83 @@ def fetch_daily_previews(ytdlp, count=PREVIEW_COUNT, log=None):
         out.sort(key=lambda r: r["views"], reverse=True)
         return out
 
-    picks = pick(60.0)[:count]
+    picks = pick(min_duration)
     if len(picks) < count:
-        picks = pick(0.0)[:count]
+        extra = pick(0.0, skip={p["id"] for p in picks})
+        picks = sorted(picks + extra, key=lambda r: r["views"], reverse=True)
+    picks = picks[:count]
     for p in picks:
         p.pop("views", None)
     if not picks:
-        raise RuntimeError("no preview videos found for today")
+        raise RuntimeError("no {} found".format(label))
     if log:
-        log("ViceTube daily previews: " + ", ".join(p["id"] for p in picks))
+        log("ViceTube {}: {} videos ({})".format(
+            label, len(picks), ", ".join(p["id"] for p in picks[:6])))
     return picks
+
+
+def fetch_daily_previews(ytdlp, count=PREVIEW_COUNT, log=None):
+    """Top "GTA 6" videos uploaded today: YouTube's Today filter, ranked by views."""
+    return fetch_popular_videos(ytdlp, PREVIEW_SEARCH_URL, count, log=log,
+                                label="daily previews")
+
+
+def fetch_vodka_day(ytdlp, count=PREVIEW_COUNT, log=None):
+    """Most popular "Vodka GTA 6" videos uploaded today, ranked by views."""
+    return fetch_popular_videos(ytdlp, VODKA_DAY_URL, count, log=log,
+                                label="Vodka GTA 6 today")
+
+
+def fetch_vodka_week(ytdlp, count=MAX_SEARCH_RESULTS, log=None):
+    """Most popular "Vodka GTA 6" videos from this week, ranked by views."""
+    return fetch_popular_videos(ytdlp, VODKA_WEEK_URL, count, log=log,
+                                label="Vodka GTA 6 this week")
+
+
+def is_vodka_query(q):
+    q = str(q or "").strip().casefold()
+    return q == "vodka" or q == VODKA_QUERY.casefold()
+
+
+def compose_previews(gta_items=None, vodka_items=None):
+    """Build the 6 bottom cards: fixed left, 4 GTA 6 previews, Vodka GTA 6 right."""
+    items = [dict(FIXED_LEFT_PREVIEW)]
+    used = {FIXED_LEFT_PREVIEW["id"]}
+    right = None
+    for it in (vodka_items or []):
+        vid = str((it or {}).get("id") or "")
+        if vid and vid not in used:
+            right = dict(it)
+            used.add(vid)
+            break
+    if right is None:
+        right = dict(VODKA_FALLBACK_PREVIEW)
+        used.add(right["id"])
+    pool = list(gta_items or []) + list(FALLBACK_PREVIEWS) + [VODKA_FALLBACK_PREVIEW]
+    for it in pool:
+        if len(items) >= PREVIEW_COUNT - 1:
+            break
+        vid = str((it or {}).get("id") or "")
+        if not vid or vid in used:
+            continue
+        used.add(vid)
+        items.append(dict(it))
+    items.append(right)
+    while len(items) < PREVIEW_COUNT:
+        items.append(dict(FIXED_LEFT_PREVIEW))
+    return items[:PREVIEW_COUNT]
 
 
 def load_preview_cache():
     try:
         with open(PREVIEWS_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if data.get("version") != PREVIEW_CACHE_VERSION:
+            return "", []
         items = [it for it in (data.get("items") or [])
                  if isinstance(it, dict) and it.get("id") and it.get("title")]
-        if items:
+        if (len(items) >= PREVIEW_COUNT
+                and items[0].get("id") == FIXED_LEFT_PREVIEW["id"]):
             return str(data.get("date") or ""), items[:PREVIEW_COUNT]
     except Exception:
         pass
@@ -1030,7 +1123,8 @@ def save_preview_cache(items, date_str):
         os.makedirs(CACHE_DIR, exist_ok=True)
         tmp = PREVIEWS_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"date": date_str, "items": items}, f)
+            json.dump({"version": PREVIEW_CACHE_VERSION, "date": date_str,
+                       "items": items}, f)
         os.replace(tmp, PREVIEWS_FILE)
     except Exception:
         pass
@@ -1132,8 +1226,8 @@ class DirectPlayer:
         src_fps = float(info.get("fps") or 30.0)
         if src_fps <= 0:
             src_fps = 30.0
-        # The TV refresh is about 30 per second, so 60 fps sources are thinned to 30 fps.
-        # That halves decode/scale work and keeps the picture smooth.
+        # ViceTube shows up to 30 new pictures per second. Play slower sources at
+        # their own rate, and thin faster sources to 30 fps.
         self.fps = max(1.0, min(30.0, src_fps))
         self.audio_eof = False
         self.resync_request = None
@@ -1894,10 +1988,11 @@ KB_LAYOUT = kb_layout()
 
 class YoutubeApp:
     def __init__(self, out, log, keyboard_mouse=False, arcade_vk=0x76, key_down=None,
-                 touch_marker=None, should_exit=None, input_source=None):
+                 touch_marker=None, should_exit=None, input_source=None, fullscreen=None):
         self.out = out
         self.log = log
         self.keyboard_mouse = keyboard_mouse
+        self.fullscreen = fullscreen
         self.arcade_vk = int(arcade_vk or 0x76)
         self.key_down = key_down or (lambda vk: False)
         self.touch_marker = touch_marker or (lambda: None)
@@ -1922,7 +2017,7 @@ class YoutubeApp:
         self.preview_started = 0
         preview_date, preview_items = load_preview_cache()
         self.previews_date = preview_date
-        self.previews = preview_items or [dict(p) for p in FALLBACK_PREVIEWS]
+        self.previews = preview_items or compose_previews()
         self.play_origin = "results"
         self._last_alive_commit = 0.0
         self.kb_last_input = time.monotonic()
@@ -1933,6 +2028,7 @@ class YoutubeApp:
         self.search_token = 0
         self.search_error = ""
         self.search_append = False
+        self.vodka_mode = False
         self.no_more_results = False
         self.current_title = ""
         self.resolve_result = None
@@ -2267,12 +2363,20 @@ class YoutubeApp:
         self.search_error = ""
         self.search_token += 1
         token = self.search_token
+        vodka = is_vodka_query(q)
+        self.vodka_mode = vodka
         self.set_state("searching")
-        self.log_msg("searching '{}'".format(q))
+        if vodka:
+            self.log_msg("searching '{}' (popular today, then this week)".format(VODKA_QUERY))
+        else:
+            self.log_msg("searching '{}'".format(q))
 
         def work():
             try:
-                res = search_youtube(self.ytdlp, q, MAX_RESULTS, self.log)
+                if vodka:
+                    res = fetch_vodka_day(self.ytdlp, VODKA_DAY_RESULTS, self.log)
+                else:
+                    res = search_youtube(self.ytdlp, q, MAX_RESULTS, self.log)
                 self._search_done = (token, res, None, False)
             except Exception as exc:
                 self._search_done = (token, None, str(exc), False)
@@ -2281,7 +2385,7 @@ class YoutubeApp:
         threading.Thread(target=work, daemon=True).start()
 
     def load_more_results(self):
-        """Fetch a longer list in the background when the user nears the end."""
+        """Fetch more results in the background when the user nears the end."""
         if self.search_busy or self.no_more_results or self.state != "results":
             return
         if len(self.results) >= MAX_SEARCH_RESULTS:
@@ -2289,6 +2393,24 @@ class YoutubeApp:
             return
         q = self.query.strip()
         if not q:
+            return
+        if getattr(self, "vodka_mode", False) and is_vodka_query(q):
+            self.search_busy = True
+            self.search_append = True
+            self.search_error = ""
+            self.search_token += 1
+            token = self.search_token
+            self.log_msg("loading this week's popular '{}' results".format(VODKA_QUERY))
+
+            def work_week():
+                try:
+                    res = fetch_vodka_week(self.ytdlp, MAX_SEARCH_RESULTS, self.log)
+                    self._search_done = (token, res, None, True)
+                except Exception as exc:
+                    self._search_done = (token, None, str(exc), True)
+
+            self._search_done = None
+            threading.Thread(target=work_week, daemon=True).start()
             return
         want = min(len(self.results) + SEARCH_BATCH, MAX_SEARCH_RESULTS)
         self.search_busy = True
@@ -2414,22 +2536,33 @@ class YoutubeApp:
         return os.path.join(CACHE_DIR, "preview-{}.jpg".format(vid))
 
     def refresh_daily_previews(self):
-        """Replace the previews with today's top "GTA 6" videos once per day."""
+        """Update bottom previews once per day: fixed left, GTA 6 middle, top Vodka right."""
         today = time.strftime("%Y-%m-%d")
         if self.previews_date == today and len(self.previews) >= PREVIEW_COUNT:
             return
 
         def work():
+            gta_items, vodka_items, errors = [], [], []
             try:
-                items = fetch_daily_previews(self.ytdlp, PREVIEW_COUNT, self.log)
+                gta_items = fetch_daily_previews(self.ytdlp, PREVIEW_COUNT + 2, self.log)
             except Exception as exc:
-                self.log_msg("daily previews failed: {}".format(exc))
-                return
+                errors.append("GTA 6: {}".format(exc))
+            try:
+                vodka_items = fetch_vodka_day(self.ytdlp, 2, self.log)
+            except Exception as exc:
+                errors.append("Vodka GTA 6: {}".format(exc))
             if self.stop:
                 return
+            if not gta_items and not vodka_items:
+                self.log_msg("daily previews failed: " + "; ".join(errors))
+                return
+            if errors:
+                self.log_msg("daily previews partial: " + "; ".join(errors))
+            items = compose_previews(gta_items, vodka_items)
             self.previews = items
-            self.previews_date = today
-            save_preview_cache(items, today)
+            if gta_items and vodka_items:
+                self.previews_date = today
+                save_preview_cache(items, today)
             if self.preview_sel >= len(self.previews):
                 self.preview_sel = 0
             self.start_preview_thumbnails()
@@ -2720,8 +2853,15 @@ class YoutubeApp:
         d.ellipse([kx - 13, ty - 13, kx + 13, ty + 13], fill=(245, 242, 255, 255))
         # title + volume
         title = fit_text(d, self.current_title or (self.info or {}).get("title") or "ViceTube",
-                         F("bold", 30), 1320)
+                         F("bold", 30), 950)
         d.text((230, 1035), title, font=F("bold", 30), fill=TEXT, anchor="lm")
+        hf = F("regular", 23)
+        hx = 1240
+        hx = pill(d, hx, 1035, FULLSCREEN_KEY, size=24) + 8
+        d.text((hx, 1034), "Fullscreen", font=hf, fill=SUB, anchor="lm")
+        hx += int(d.textlength("Fullscreen", font=hf)) + 20
+        hx = pill(d, hx, 1035, "View", size=24) + 8
+        d.text((hx, 1034), "Fullscreen", font=hf, fill=SUB, anchor="lm")
         d.text((1810, 1035), "Vol {}%".format(self.volume), font=F("regular", 26),
                fill=SUB, anchor="rm")
         return img
@@ -3044,6 +3184,10 @@ class YoutubeApp:
                     self.stick_latch = True
                     if not (buttons & RIGHT):
                         pressed |= RIGHT
+
+                if self.fullscreen is not None and (pressed & FULLSCREEN_BTN):
+                    active = self.fullscreen.toggle()
+                    self.log_msg("fullscreen {}".format("on" if active else "off"))
 
                 keys = set(self.input.keys())
                 mx, my, mclick, mmoved = self.input.mouse()
@@ -3624,8 +3768,8 @@ class YoutubeApp:
             hint_bar(d, 1042, [
                 ("pill", "B", None), ("text", "Cancel", None),
                 ("gap", None, None),
-                                    ("pill", "F7", None), ("text", "Back to Game", None),
-                ])
+                ("pill", "F7", None), ("text", "Back to Game", None),
+            ] + fullscreen_hints())
         elif self.state == "search":
             self.draw_side_video(d, img)
             if self.kb_visible:
@@ -3672,13 +3816,14 @@ class YoutubeApp:
                         ("gap", None, None),
                         ("pill", "B", None), ("text", "Close", None),
                     ]
+                hint_segments = hint_segments + fullscreen_hints()
                 hint_bar(d, 1042, hint_segments)
             else:
                 hint_bar(d, 1042, [
                     ("pill", "A", None), ("text", "Keyboard", None),
                     ("gap", None, None),
                     ("pill", "B", None), ("text", "Back to Game", None),
-                ])
+                ] + fullscreen_hints())
             self.draw_previews(img)
         elif self.state == "results":
             self.draw_results(d, img)
@@ -3697,7 +3842,7 @@ class YoutubeApp:
                 ("pill", "", "up"), ("pill", "", "down"), ("text", "Choose", None),
                 ("gap", None, None),
                 ("pill", "B", None), ("text", "Back", None),
-            ])
+            ] + fullscreen_hints())
         elif self.state == "loading":
             self.draw_loading(d, img, now)
         # message banner
@@ -3880,7 +4025,7 @@ class YoutubeApp:
             ("pill", "B", None), ("text", "Cancel", None),
             ("gap", None, None),
             ("pill", "F7", None), ("text", "Back to Game", None),
-        ])
+        ] + fullscreen_hints())
 
 
 if __name__ == "__main__":
