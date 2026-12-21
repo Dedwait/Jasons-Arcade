@@ -3,7 +3,7 @@
     "ps2": {
       "name": "PS2TV patch",
       "version": "2.8.2-tv",
-      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.1/Jasons-Arcade-Patch-PS2TV.zip",
+      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.5/Jasons-Arcade-Patch-PS2TV.zip",
       "file": "Jasons-Arcade-Patch-PS2TV.zip",
       "sha256": "d52ed29e6849abf78763591c593fe26963edc0fd3fe316851fb88b96ff9b32a1",
       "exe": "pcsx2-qt.exe",
@@ -12,7 +12,7 @@
     "gc": {
       "name": "Dolphin TV patch",
       "version": "2609b",
-      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.1/Jasons-Arcade-Patch-Dolphin.zip",
+      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.5/Jasons-Arcade-Patch-Dolphin.zip",
       "file": "Jasons-Arcade-Patch-Dolphin.zip",
       "sha256": "1b25ed12ae91fa52a7b4c8fc7e2ade4d0522f785b40816c303e737f1f05ea5e8",
       "exe": "Dolphin.exe",
@@ -21,7 +21,7 @@
     "xbox": {
       "name": "Xemu TV patch",
       "version": "0.8.141",
-      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.1/Jasons-Arcade-Patch-Xemu.zip",
+      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.5/Jasons-Arcade-Patch-Xemu.zip",
       "file": "Jasons-Arcade-Patch-Xemu.zip",
       "sha256": "de8b3f862766d56072ff1f0dd3ab865544e36af5a5d081a2f0f613c17b1f3fc2",
       "exe": "xemu.exe",
@@ -30,7 +30,7 @@
     "n64": {
       "name": "Project64 GLideN64 TV patch",
       "version": "3.0.1",
-      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.1/Jasons-Arcade-Patch-Project64.zip",
+      "url": "https://github.com/Dedwait/Jasons-Arcade/releases/download/0.8.5/Jasons-Arcade-Patch-Project64.zip",
       "file": "Jasons-Arcade-Patch-Project64.zip",
       "sha256": "d22b9ac514fe8de08f95f8b670516d20abcb294729e7a5aa580553c5c211f80c",
       "exe": "Plugin\\GFX\\GLideN64\\GLideN64.dll",

@@ -10,6 +10,7 @@ Controls:
   Y search, LB/RB skip 15 s, hold LT/RT to rewind/fast forward, Menu (Start)
   starts a search / acts as Enter, Up/Down or right stick up/down volume,
   View (the two overlapping squares button) switches true fullscreen on/off.
+  While a video plays, Y switches 60 fps mode on/off (true fullscreen only).
   Keyboard and mouse: type to search, arrows/Enter/Esc/Space, click results
   and player controls. The mouse is read with raw input and drawn as a white
   pointer on the TV picture, so it works on every page in both controller and
@@ -19,8 +20,11 @@ Controls:
   selected with the controller (left/right from the keyboard edges, or up from
   the first/last preview) or clicked with the mouse; A or a click plays that
   video. Hold LT+Down (1 s) or LB+RB+L3+R3 (2 s), or press the Arcade key, to
-  close ViceTube and return to the game. F11 toggles true fullscreen on the
-  player's monitor, like the emulators.
+  close ViceTube and return to the game. F (while a video plays) or the
+  controller View button toggles true fullscreen on the player's monitor;
+  F11 also still works, like the emulators. P toggles 60 fps mode while a
+  video plays; 60 fps mode only plays at up to 60 fps while true fullscreen
+  is on.
 """
 import ctypes
 import json
@@ -166,6 +170,12 @@ FORMAT_SELECTOR = ("bv*[height>=1300][height<=1440][vcodec^=av01]+ba/"
                    "bv*[height<=1080]+ba/b[height<=1080]/b")
 FALLBACK_FORMAT_SELECTOR = ("bv*[height<=1080][vcodec^=avc1]+ba[ext=m4a]/"
                             "bv*[height<=1080]+ba/b[height<=1080]/b")
+# 60 fps mode (true fullscreen only): prefer a 50/60 fps stream. 1440p AV1 60 and
+# 1080p H.264 60 decode fast enough; 60 fps 1440p VP9 is too slow and causes stutter.
+FORMAT_SELECTOR_60 = ("bv*[height>=1300][height<=1440][vcodec^=av01][fps>=50]+ba/"
+                      "bv*[height<=1080][vcodec^=avc1][fps>=50]+ba[ext=m4a]/"
+                      "bv*[height<=1080][fps>=50]+ba/"
+                      + FORMAT_SELECTOR)
 MAX_PLAY_RETRIES = 2
 CREATE_NO_WINDOW = 0x08000000
 
@@ -174,8 +184,12 @@ UP, DOWN, LEFT, RIGHT = 0x0001, 0x0002, 0x0004, 0x0008
 START_BTN, BACK_BTN = 0x0010, 0x0020
 L3, R3, LB, RB = 0x0040, 0x0080, 0x0100, 0x0200
 A_BTN, B_BTN, X_BTN, Y_BTN = 0x1000, 0x2000, 0x4000, 0x8000
-FULLSCREEN_KEY = "F11"
+FULLSCREEN_KEY = "F"
+FULLSCREEN_VK = 0x46  # F while a video plays
 FULLSCREEN_BTN = BACK_BTN  # View button (two overlapping squares)
+FPS60_KEY = "P"
+FPS60_VK = 0x50  # P (F10 is Vodka's own settings overlay)
+FPS60_BTN = Y_BTN  # controller Y while a video plays
 LEAVE_COMBO = LB | RB | L3 | R3
 BACK_HOLD_MS = 1000
 COMBO_HOLD_MS = 2000
@@ -229,6 +243,50 @@ def _hidden_popen(args, stdout=None, stderr=None):
         args, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
         startupinfo=si, creationflags=CREATE_NO_WINDOW,
     )
+
+
+_COOKIE_ERR_WORDS = ("cookie", "decrypt", "database", "permission", "access is denied")
+
+
+def _ytdlp_auth_args():
+    """Cookies for YouTube: env file, local cookies.txt, or Firefox cookies."""
+    path = os.environ.get("JASONS_ARCADE_COOKIES")
+    if path and os.path.isfile(path):
+        return ["--cookies", path]
+    local = os.path.join(HERE, "cookies.txt")
+    if os.path.isfile(local):
+        return ["--cookies", local]
+    appdata = os.environ.get("APPDATA") or ""
+    if appdata and os.path.isfile(os.path.join(appdata, "Mozilla", "Firefox", "profiles.ini")):
+        return ["--cookies-from-browser", "firefox"]
+    return []
+
+
+def _run_ytdlp_text(ytdlp, args, timeout=90):
+    """Run yt-dlp and return (error, stdout). Retries without cookies if the
+    cookie source itself fails to load."""
+    auth = _ytdlp_auth_args()
+    tries = [auth, []] if auth else [[]]
+    last_err = "yt-dlp failed"
+    for extra in tries:
+        proc = _hidden_popen([ytdlp, "--no-warnings"] + extra + args,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.communicate(timeout=5)
+            except Exception:
+                pass
+            return "yt-dlp timed out", None
+        if proc.returncode == 0:
+            return None, (out or b"").decode("utf-8", "ignore")
+        msg = (err or b"").decode("utf-8", "ignore").strip().splitlines()
+        last_err = msg[-1] if msg else "yt-dlp failed"
+        if extra and not any(w in last_err.lower() for w in _COOKIE_ERR_WORDS):
+            break
+    return last_err, None
 
 
 def _kill_proc(proc):
@@ -291,6 +349,7 @@ def F(kind, size):
 
 TEXT = (246, 242, 255, 255)
 SUB = (196, 190, 222, 255)
+HINT_BLUE = (96, 168, 255, 255)
 DIM = (160, 158, 184, 255)
 ACCENT = (188, 162, 255, 255)
 PINK = (255, 45, 170, 255)
@@ -398,7 +457,9 @@ def pill(draw, x, y, label, size=25, tri=None):
     tw = draw.textlength(label, font=f) if label else 0
     h = size + 12
     w = max(h, int(tw) + 26)
-    r = h // 2
+    # "key" marks a keyboard key: a square chip with slightly rounded corners,
+    # to stand apart from the round controller button chips.
+    r = max(6, h // 5) if tri == "key" else h // 2
     draw.rounded_rectangle([x, y - h // 2, x + w, y + h // 2], radius=r, fill=(238, 238, 246, 255))
     cx = x + w // 2
     if tri == "left":
@@ -414,41 +475,156 @@ def pill(draw, x, y, label, size=25, tri=None):
     return x + w
 
 
-def fullscreen_hints():
-    """Hint bar pieces for the keyboard and controller fullscreen toggles."""
-    return [
+_HINT_ICON_CACHE = {}
+
+
+def _hint_icon(kind, h=26, color=(222, 222, 236, 255)):
+    """Small line-art keyboard or controller icon for the hint bar."""
+    key = (kind, h, color)
+    icon = _HINT_ICON_CACHE.get(key)
+    if icon is not None:
+        return icon
+    path = os.path.join(HERE, "hint-{}.png".format(kind))
+    if os.path.isfile(path):
+        try:
+            mask = Image.open(path).convert("L")
+            w = max(1, int(round(mask.width * h / float(mask.height))))
+            mask = mask.resize((w, h), Image.LANCZOS)
+            img = Image.new("RGBA", (w, h), (color[0], color[1], color[2], 0))
+            img.putalpha(mask)
+            _HINT_ICON_CACHE[key] = img
+            return img
+        except Exception:
+            pass
+    s = 4
+    if kind == "keyboard":
+        w = int(round(h * 1.75))
+        img = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        lw = max(2, int(round(h * 0.09))) * s
+        x0, y0 = int(w * s * 0.09), int(h * s * 0.20)
+        x1, y1 = int(w * s * 0.91), int(h * s * 0.80)
+        d.rounded_rectangle([x0, y0, x1, y1], radius=int(h * s * 0.16),
+                            outline=color, width=lw)
+        r = max(2, int(round(h * 0.05))) * s
+        for cx in (0.31, 0.50, 0.69):
+            px, py = int(w * s * cx), int(h * s * 0.43)
+            d.ellipse([px - r, py - r, px + r, py + r], fill=color)
+        sx0, sx1 = int(w * s * 0.33), int(w * s * 0.67)
+        sy = int(h * s * 0.63)
+        bar = max(1, int(round(h * 0.045)) * s)
+        d.rounded_rectangle([sx0, sy - bar, sx1, sy + bar], radius=bar, fill=color)
+    else:
+        w = int(round(h * 1.62))
+        img = Image.new("RGBA", (w * s, h * s), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([int(w * s * 0.10), int(h * s * 0.20),
+                             int(w * s * 0.90), int(h * s * 0.64)],
+                            radius=int(h * s * 0.20), fill=color)
+        d.ellipse([int(w * s * 0.05), int(h * s * 0.40),
+                   int(w * s * 0.40), int(h * s * 0.94)], fill=color)
+        d.ellipse([int(w * s * 0.60), int(h * s * 0.40),
+                   int(w * s * 0.95), int(h * s * 0.94)], fill=color)
+        clear = (0, 0, 0, 0)
+        cx, cy = int(w * s * 0.28), int(h * s * 0.51)
+        arm = int(h * s * 0.085)
+        thick = max(2, int(h * s * 0.052))
+        d.rectangle([cx - arm, cy - thick, cx + arm, cy + thick], fill=clear)
+        d.rectangle([cx - thick, cy - arm, cx + thick, cy + arm], fill=clear)
+        r = max(2, int(h * s * 0.045))
+        for bx, by in ((0.68, 0.45), (0.77, 0.56)):
+            px, py = int(w * s * bx), int(h * s * by)
+            d.ellipse([px - r, py - r, px + r, py + r], fill=clear)
+    img = img.resize((w, h), Image.LANCZOS)
+    _HINT_ICON_CACHE[key] = img
+    return img
+
+
+def _paste_hint_icon(draw, x, y, kind):
+    icon = _hint_icon(kind)
+    top = int(round(y - icon.height / 2.0))
+    im = getattr(draw, "_image", None) or getattr(draw, "im", None)
+    if im is not None and im.mode == "RGBA":
+        im.alpha_composite(icon, (int(x), top))
+    elif im is not None:
+        im.paste(icon, (int(x), top), icon)
+
+
+def fullscreen_hints(fullscreen_on=False, fps60=False):
+    """Hint bar pieces for fullscreen (keyboard + controller), plus the 60 fps
+    toggle (keyboard + controller) only while true fullscreen is on."""
+    segs = [
         ("gap", None, None),
-        ("pill", FULLSCREEN_KEY, None), ("text", "Fullscreen", None),
-        ("gap", None, None),
-        ("pill", "View", None), ("text", "Fullscreen", None),
+        ("pill", FULLSCREEN_KEY, "key"), ("icon", "keyboard", None),
+        ("space", None, None), ("text", "or", None), ("space", None, None),
+        ("pill", "View", None), ("icon", "controller", None),
+        ("space", None, None), ("text", "Fullscreen", None),
     ]
+    if fullscreen_on:
+        segs += [
+            ("gap", None, None),
+            ("pill", FPS60_KEY, "key"), ("icon", "keyboard", None),
+            ("space", None, None), ("text", "or", None), ("space", None, None),
+            ("pill", "Y", None), ("icon", "controller", None),
+            ("space", None, None),
+            ("text0", "60 FPS ", None),
+            ("text0", "off", None if fps60 else HINT_BLUE),
+            ("text0", "/", None),
+            ("text0", "on", HINT_BLUE if fps60 else (244, 242, 252, 255)),
+        ]
+    return segs
 
 
-def hint_bar(draw, y, segments):
-    f = F("regular", 26)
+def layout_hint_segments(draw, segments, f, pill_size=25):
     width = 0
     for kind, val, tri in segments:
         if kind == "pill":
-            pf = F("bold", 21)
+            pf = F("bold", max(16, pill_size - 4))
             tw = draw.textlength(val, font=pf) if val else 0
-            width += max(37, int(tw) + 26) + 8
+            width += max(pill_size + 12, int(tw) + 26) + 8
         elif kind == "text":
             width += draw.textlength(val, font=f) + 8
+        elif kind == "text0":
+            width += draw.textlength(val, font=f)
+        elif kind == "icon":
+            width += _hint_icon(val).width + 4
+        elif kind == "space":
+            width += 9
         elif kind == "gap":
             width += 22
         elif kind == "gap2":
             width += 40
-    x = (W - width) // 2
+    return width
+
+
+def draw_hint_segments(draw, x, y, segments, f, pill_size=25,
+                       text_color=(222, 222, 236, 255)):
     for kind, val, tri in segments:
         if kind == "pill":
-            x = pill(draw, x, y, val, size=25, tri=tri) + 8
+            x = pill(draw, x, y, val, size=pill_size, tri=tri) + 8
         elif kind == "text":
-            draw.text((x, y - 1), val, font=f, fill=(222, 222, 236, 255), anchor="lm")
+            draw.text((x, y - 1), val, font=f, fill=tri if tri else text_color, anchor="lm")
             x += draw.textlength(val, font=f) + 8
+        elif kind == "text0":
+            draw.text((x, y - 1), val, font=f, fill=tri if tri else text_color, anchor="lm")
+            x += draw.textlength(val, font=f)
+        elif kind == "icon":
+            _paste_hint_icon(draw, x, y, val)
+            x += _hint_icon(val).width + 4
+        elif kind == "space":
+            x += 9
         elif kind == "gap":
             x += 22
         elif kind == "gap2":
             x += 40
+    return x
+
+
+def hint_bar(draw, y, segments):
+    f = F("regular", 26)
+    width = layout_hint_segments(draw, segments, f, 25)
+    x = (W - width) // 2
+    draw_hint_segments(draw, x, y, segments, f, 25)
 
 
 _KEYWORD_RECTS = None
@@ -561,26 +737,20 @@ class SideVideo:
 
     def _resolve(self):
         url = "https://www.youtube.com/shorts/" + self.video_id
-        proc = _hidden_popen(
-            [self.ytdlp, "--no-warnings", "-f",
-             "bv*[height<=720][vcodec^=avc1]/bv*[height<=720]", "-g", url],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            out, err = proc.communicate(timeout=45)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            raise RuntimeError("yt-dlp timed out")
-        if proc.returncode != 0:
-            msg = (err or b"").decode("utf-8", "ignore").strip().splitlines()
-            raise RuntimeError(msg[-1] if msg else "yt-dlp failed")
-        lines = [ln.strip() for ln in (out or b"").decode("utf-8", "ignore").splitlines()
-                 if ln.strip()]
+        err, out = _run_ytdlp_text(
+            self.ytdlp,
+            ["-f", "bv*[height<=720][vcodec^=avc1]/bv*[height<=720]", "-g", url],
+            timeout=45)
+        if err:
+            raise RuntimeError(err)
+        lines = [ln.strip() for ln in (out or "").splitlines() if ln.strip()]
         if not lines:
             raise RuntimeError("no video stream")
         return lines[0]
 
     def _run(self):
         stream_url = None
+        fails = 0
         while not self.stop_event.is_set():
             if not self.active:
                 time.sleep(0.1)
@@ -606,9 +776,12 @@ class SideVideo:
                         self.seq += 1
                     got += 1
                 self._kill_proc()
-                if got == 0:
+                if got > 0:
+                    fails = 0
+                else:
                     stream_url = None
-                    time.sleep(1.0)
+                    fails += 1
+                    time.sleep(min(30.0, 2.0 ** min(fails, 4)))
             except Exception as exc:
                 try:
                     self.log("vicetube: side video error: {}".format(exc))
@@ -616,7 +789,8 @@ class SideVideo:
                     pass
                 stream_url = None
                 self._kill_proc()
-                time.sleep(2.0)
+                fails += 1
+                time.sleep(min(60.0, 2.0 ** min(fails + 1, 5)))
 
 
 def draw_spinner(draw, cx, cy, radius, t, color=ACCENT):
@@ -972,17 +1146,10 @@ def blend_overlay(view, overlay):
 
 
 def _run_ytdlp_json(ytdlp, args, timeout=90):
-    proc = _hidden_popen([ytdlp, "--no-warnings"] + args,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        raise RuntimeError("yt-dlp timed out")
-    if proc.returncode != 0:
-        msg = (err or b"").decode("utf-8", "ignore").strip().splitlines()
-        raise RuntimeError(msg[-1] if msg else "yt-dlp failed")
-    return json.loads(out.decode("utf-8", "ignore"))
+    err, out = _run_ytdlp_text(ytdlp, args, timeout=timeout)
+    if err:
+        raise RuntimeError(err)
+    return json.loads(out)
 
 
 def search_youtube(ytdlp, query, count=MAX_RESULTS, log=None):
@@ -1130,9 +1297,12 @@ def save_preview_cache(items, date_str):
         pass
 
 
-def resolve_stream(ytdlp, video_id, log=None, fallback=False):
+def resolve_stream(ytdlp, video_id, log=None, fallback=False, sixty=False):
     url = "https://www.youtube.com/watch?v=" + video_id
-    selector = FALLBACK_FORMAT_SELECTOR if fallback else FORMAT_SELECTOR
+    if fallback:
+        selector = FALLBACK_FORMAT_SELECTOR
+    else:
+        selector = FORMAT_SELECTOR_60 if sixty else FORMAT_SELECTOR
     data = _run_ytdlp_json(ytdlp, ["-f", selector, "-J", url], timeout=90)
     video_url = audio_url = None
     fps = 0.0
@@ -1213,22 +1383,24 @@ class DirectPlayer:
         self.is_live = False
         self.started = False
         self.fps = 30.0
+        self.max_fps = 30.0
         self.audio_eof = False
         self.resync_request = None
         self.last_commit = 0.0
         self.stage = None
         self.cursor = None
 
-    def start(self, info, start=0.0):
+    def start(self, info, start=0.0, max_fps=30.0):
         self.info = info
         self.duration = float(info.get("duration") or 0)
         self.is_live = bool(info.get("is_live"))
         src_fps = float(info.get("fps") or 30.0)
         if src_fps <= 0:
             src_fps = 30.0
-        # ViceTube shows up to 30 new pictures per second. Play slower sources at
-        # their own rate, and thin faster sources to 30 fps.
-        self.fps = max(1.0, min(30.0, src_fps))
+        # 30 fps mode shows up to 30 new pictures per second. 60 fps mode (true fullscreen
+        # only) shows up to 60. Play slower sources at their own rate, and thin faster ones.
+        self.max_fps = 60.0 if float(max_fps or 30.0) >= 60.0 else 30.0
+        self.fps = max(1.0, min(self.max_fps, src_fps))
         self.audio_eof = False
         self.resync_request = None
         self.start_offset = max(0.0, float(start))
@@ -1251,7 +1423,7 @@ class DirectPlayer:
         # Keep the loading screen at full size until the first video frame is ready.
         self.out_w, self.out_h = out_w, out_h
         w, h = out_w, out_h
-        fps_filter = "fps=30," if src_fps > 30.5 else ""
+        fps_filter = "fps={:d},".format(int(self.max_fps)) if src_fps > self.max_fps + 0.5 else ""
         same_size = (src_w == w and src_h == h)
         if same_size:
             vf = fps_filter.rstrip(",")
@@ -2052,6 +2224,12 @@ class YoutubeApp:
         self.prev_buttons = 0
         self.stick_latch = False
         self.prev_hotkey = self.key_down(self.arcade_vk)
+        self.prev_fps60_key = False
+        self.prev_fullscreen_key = False
+        self.fps60 = False
+        self.play_mode = 30
+        self._pending_sixty = False
+        self._pending_resume = None
         self.combo_since = None
         self.back_since = None
         self.mouse_ui = (0, 0)
@@ -2646,20 +2824,24 @@ class YoutubeApp:
 
     # -------------------------------------------------------------- playback
 
-    def _resolve_item(self, result, fallback=False):
+    def _resolve_item(self, result, fallback=False, sixty=None, resume=None):
         self.current_item = dict(result)
         self.current_title = result.get("title") or ""
         self.resolve_token += 1
         token = self.resolve_token
         self.resolve_result = None
+        self._pending_sixty = self.fps60_active() if sixty is None else bool(sixty)
+        self._pending_resume = resume or (0.0, False)
         self._resolve_info_text = self.current_title
         self.set_state("loading")
-        self.log_msg("resolving {}{}".format(result["id"], " (fallback format)" if fallback else ""))
+        self.log_msg("resolving {}{}{}".format(result["id"], " (fallback format)" if fallback else "",
+                                              " (60 fps stream)" if self._pending_sixty else ""))
         vid = result["id"]
+        sixty_flag = self._pending_sixty
 
         def work():
             try:
-                info = resolve_stream(self.ytdlp, vid, self.log, fallback=fallback)
+                info = resolve_stream(self.ytdlp, vid, self.log, fallback=fallback, sixty=sixty_flag)
                 self.resolve_result = (token, info, None)
             except Exception as exc:
                 self.resolve_result = (token, None, str(exc))
@@ -2703,14 +2885,76 @@ class YoutubeApp:
         if message:
             self.set_message(message)
 
-    def start_streams(self, info, start=0.0):
+    def fps60_active(self):
+        """True when 60 fps mode is on and true fullscreen is active."""
+        if not self.fps60 or self.fullscreen is None:
+            return False
+        try:
+            return bool(self.fullscreen.is_active())
+        except Exception:
+            return False
+
+    def fullscreen_active(self):
+        if self.fullscreen is None:
+            return False
+        try:
+            return bool(self.fullscreen.is_active())
+        except Exception:
+            return False
+
+    def toggle_fullscreen(self):
+        if self.fullscreen is None:
+            return
+        active = self.fullscreen.toggle()
+        self.log_msg("fullscreen {}".format("on" if active else "off"))
+        self._ui_dirty = True
+        if self.overlay_visible or (self.player is not None and self.player.paused):
+            self._redraw_overlay(force=True)
+
+    def toggle_fps60(self):
+        self.fps60 = not self.fps60
+        active = self.fps60_active()
+        self.log_msg("60 fps mode {} (fullscreen only, {})".format(
+            "on" if self.fps60 else "off", "active" if active else "inactive"))
+        self.set_message("60 fps mode {} (fullscreen only)".format("ON" if self.fps60 else "OFF"))
+        if self.state == "playing":
+            self.show_overlay()
+            self._redraw_overlay(force=True)
+
+    def restart_for_mode(self, want_mode, player):
+        """Switch between 30 and 60 fps playback at the current picture position."""
+        pos = player.progress() if player is not None else 0.0
+        paused = bool(player.paused) if player is not None else False
+        if player is not None and player.duration > 0:
+            pos = min(pos, max(0.0, player.duration - 1.5))
+        pos = max(0.0, pos)
+        self.log_msg("switch to {} fps at {:.1f}s{}".format(
+            want_mode, pos, " (paused)" if paused else ""))
+        if want_mode == 60 and self.info is not None and float(self.info.get("fps") or 0) < 50:
+            # The current stream is 30 fps: resolve a 60 fps stream, then resume here.
+            item = self.current_item or {}
+            if item.get("id"):
+                self._resolve_item(item, sixty=True, resume=(pos, paused))
+                self.push_frame(force=True)
+                return
+        if self.info is not None:
+            self.start_streams(self.info, pos, sixty=(want_mode == 60))
+            if paused and self.player is not None:
+                self.toggle_pause()
+                self.overlay_visible = True
+                self._redraw_overlay(force=True)
+
+    def start_streams(self, info, start=0.0, sixty=None):
+        if sixty is None:
+            sixty = self.fps60_active()
         if self.player is not None:
             self.player.stop()
             self.player = None
         self.info = info
+        self.play_mode = 60 if sixty else 30
         self.player = DirectPlayer(self.shm, self.ffmpeg, self.log, self.volume)
         self.player.set_volume(self.volume)
-        self.player.start(info, start)
+        self.player.start(info, start, max_fps=60.0 if sixty else 30.0)
         self.overlay_visible = False
         self._overlay_rgba = None
         self.overlay_until = 0.0
@@ -2718,7 +2962,9 @@ class YoutubeApp:
         self.combo_since = None
         self.back_since = None
         self.set_state("playing")
-        self.log_msg("playing '{}' start={:.1f}".format(info.get("title") or self.current_title, start))
+        self.log_msg("playing '{}' start={:.1f} mode={}fps source={:.0f}fps".format(
+            info.get("title") or self.current_title, start, self.play_mode,
+            float(info.get("fps") or 0)))
 
     def poll_resolve(self):
         res = self.resolve_result
@@ -2729,6 +2975,7 @@ class YoutubeApp:
         if token != self.resolve_token:
             return
         if err or not info:
+            self._pending_resume = None
             self.log_msg("resolve failed: {}".format(err))
             self.return_from_play("Could not play video: {}".format(err or "unknown error"))
             self._ui_dirty = True
@@ -2736,7 +2983,13 @@ class YoutubeApp:
         self.info = info
         if info.get("title"):
             self.current_title = info["title"]
-        self.start_streams(info, 0.0)
+        pos, paused = self._pending_resume or (0.0, False)
+        self._pending_resume = None
+        self.start_streams(info, pos)
+        if paused and self.player is not None:
+            self.toggle_pause()
+            self.overlay_visible = True
+            self._redraw_overlay(force=True)
 
     def stop_playback(self, go_results=True, message=""):
         if self.player is not None:
@@ -2746,6 +2999,7 @@ class YoutubeApp:
                 pass
             self.player = None
         self.info = None
+        self._pending_resume = None
         self.overlay_visible = False
         self._overlay_rgba = None
         self.resolve_token += 1
@@ -2853,15 +3107,11 @@ class YoutubeApp:
         d.ellipse([kx - 13, ty - 13, kx + 13, ty + 13], fill=(245, 242, 255, 255))
         # title + volume
         title = fit_text(d, self.current_title or (self.info or {}).get("title") or "ViceTube",
-                         F("bold", 30), 950)
+                         F("bold", 30), 620)
         d.text((230, 1035), title, font=F("bold", 30), fill=TEXT, anchor="lm")
         hf = F("regular", 23)
-        hx = 1240
-        hx = pill(d, hx, 1035, FULLSCREEN_KEY, size=24) + 8
-        d.text((hx, 1034), "Fullscreen", font=hf, fill=SUB, anchor="lm")
-        hx += int(d.textlength("Fullscreen", font=hf)) + 20
-        hx = pill(d, hx, 1035, "View", size=24) + 8
-        d.text((hx, 1034), "Fullscreen", font=hf, fill=SUB, anchor="lm")
+        draw_hint_segments(d, 900, 1035, fullscreen_hints(self.fullscreen_active(), self.fps60),
+                           hf, 24, SUB)
         d.text((1810, 1035), "Vol {}%".format(self.volume), font=F("regular", 26),
                fill=SUB, anchor="rm")
         return img
@@ -3185,9 +3435,18 @@ class YoutubeApp:
                     if not (buttons & RIGHT):
                         pressed |= RIGHT
 
-                if self.fullscreen is not None and (pressed & FULLSCREEN_BTN):
-                    active = self.fullscreen.toggle()
-                    self.log_msg("fullscreen {}".format("on" if active else "off"))
+                if pressed & FULLSCREEN_BTN:
+                    self.toggle_fullscreen()
+
+                fps_key_now = bool(self.key_down(FPS60_VK))
+                if fps_key_now and not self.prev_fps60_key and self.state == "playing":
+                    self.toggle_fps60()
+                self.prev_fps60_key = fps_key_now
+
+                fs_key_now = bool(self.key_down(FULLSCREEN_VK))
+                if fs_key_now and not self.prev_fullscreen_key and self.state == "playing":
+                    self.toggle_fullscreen()
+                self.prev_fullscreen_key = fs_key_now
 
                 keys = set(self.input.keys())
                 mx, my, mclick, mmoved = self.input.mouse()
@@ -3520,6 +3779,12 @@ class YoutubeApp:
         if player is None:
             self.return_from_play()
             return False
+        # 60 fps mode only applies in true fullscreen. Switch the stream when fullscreen
+        # turns on or off, or when the 60 fps toggle changes while fullscreen is on.
+        want_mode = 60 if self.fps60_active() else 30
+        if want_mode != self.play_mode:
+            self.restart_for_mode(want_mode, player)
+            return False
         # Too far behind the sound: restart the streams at the current audio position.
         if player.resync_request is not None and not player.paused:
             pos = float(player.resync_request)
@@ -3604,6 +3869,8 @@ class YoutubeApp:
         # Controller
         if pressed & (A_BTN | X_BTN | START_BTN):
             self.toggle_pause()
+        if pressed & FPS60_BTN:
+            self.toggle_fps60()
         if (pressed & B_BTN) or mback:
             self.stop_playback(go_results=True)
             self.push_frame(force=True)
@@ -3768,8 +4035,8 @@ class YoutubeApp:
             hint_bar(d, 1042, [
                 ("pill", "B", None), ("text", "Cancel", None),
                 ("gap", None, None),
-                ("pill", "F7", None), ("text", "Back to Game", None),
-            ] + fullscreen_hints())
+                ("pill", "F7", "key"), ("text", "Back to Game", None),
+            ] + fullscreen_hints(self.fullscreen_active(), self.fps60))
         elif self.state == "search":
             self.draw_side_video(d, img)
             if self.kb_visible:
@@ -3816,14 +4083,14 @@ class YoutubeApp:
                         ("gap", None, None),
                         ("pill", "B", None), ("text", "Close", None),
                     ]
-                hint_segments = hint_segments + fullscreen_hints()
+                hint_segments = hint_segments + fullscreen_hints(self.fullscreen_active(), self.fps60)
                 hint_bar(d, 1042, hint_segments)
             else:
                 hint_bar(d, 1042, [
                     ("pill", "A", None), ("text", "Keyboard", None),
                     ("gap", None, None),
                     ("pill", "B", None), ("text", "Back to Game", None),
-                ] + fullscreen_hints())
+                ] + fullscreen_hints(self.fullscreen_active(), self.fps60))
             self.draw_previews(img)
         elif self.state == "results":
             self.draw_results(d, img)
@@ -3842,7 +4109,7 @@ class YoutubeApp:
                 ("pill", "", "up"), ("pill", "", "down"), ("text", "Choose", None),
                 ("gap", None, None),
                 ("pill", "B", None), ("text", "Back", None),
-            ] + fullscreen_hints())
+            ] + fullscreen_hints(self.fullscreen_active(), self.fps60))
         elif self.state == "loading":
             self.draw_loading(d, img, now)
         # message banner
@@ -4024,8 +4291,8 @@ class YoutubeApp:
         hint_bar(d, 1042, [
             ("pill", "B", None), ("text", "Cancel", None),
             ("gap", None, None),
-            ("pill", "F7", None), ("text", "Back to Game", None),
-        ] + fullscreen_hints())
+            ("pill", "F7", "key"), ("text", "Back to Game", None),
+        ] + fullscreen_hints(self.fullscreen_active(), self.fps60))
 
 
 if __name__ == "__main__":
